@@ -1200,6 +1200,34 @@ class BotHandlers:
         return await asyncio.to_thread(self._curate_worker, blocking)
     # --- Message Helpers & Formatting ---
 
+    @staticmethod
+    def _reply_target_text(reply: Any) -> Optional[str]:
+        """Returns the replied-to message's content, so it survives the bounded history window.
+
+        Telegram ships the replied message in the update, so this works even after the
+        original has been evicted from the chat history ring buffer.
+        """
+        if reply is None:
+            return None
+        text = getattr(reply, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            text = getattr(reply, "caption", None)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        if getattr(reply, "photo", None):
+            return "[Photo]"
+        if getattr(reply, "video", None):
+            return "[Video]"
+        if getattr(reply, "voice", None):
+            return "[Voice message]"
+        if getattr(reply, "document", None):
+            return "[Document]"
+        if getattr(reply, "sticker", None):
+            return "[Sticker]"
+        if getattr(reply, "animation", None):
+            return "[Animation/GIF]"
+        return None
+
     def _format_transcript(self, history: List[Dict[str, Any]]) -> str:
         if not history:
             return "(No recent messages)"
@@ -1208,12 +1236,17 @@ class BotHandlers:
             reply_part = ""
             target_id = msg.get("reply_to_msg_id")
             target_name = msg.get("reply_to_user_name")
+            target_text = " ".join(str(msg.get("reply_to_text") or "").split())
             if target_name and target_id:
-                reply_part = f" (replying to {target_name}, message ID: {target_id})"
+                reply_part = f" (replying to {target_name}, message ID: {target_id}"
             elif target_name:
-                reply_part = f" (replying to {target_name})"
+                reply_part = f" (replying to {target_name}"
             elif target_id:
-                reply_part = f" (replying to message ID: {target_id})"
+                reply_part = f" (replying to message ID: {target_id}"
+            if target_text:
+                reply_part += f': "{target_text}"'
+            if reply_part:
+                reply_part += ")"
             lines.append(f"[ID: {msg.get('id')}] [{msg.get('timestamp_str')}] [{msg.get('from_user_name')}]{reply_part}: {msg.get('text')}")
         return "\n".join(lines)
 
@@ -2286,6 +2319,7 @@ class BotHandlers:
         reply_to_user_name = None
         if message.reply_to_message and message.reply_to_message.from_user:
             reply_to_user_name = message.reply_to_message.from_user.full_name
+        reply_to_text = self._reply_target_text(message.reply_to_message)
 
         date_obj = getattr(message, "date", None)
         try:
@@ -2302,6 +2336,7 @@ class BotHandlers:
             "timestamp_str": now_str,
             "reply_to_msg_id": message.reply_to_message.message_id if message.reply_to_message else None,
             "reply_to_user_name": reply_to_user_name,
+            "reply_to_text": reply_to_text,
             "text": user_text,
             "media_type": media_type,
             "media_b64": media_b64,

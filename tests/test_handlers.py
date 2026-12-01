@@ -1500,9 +1500,76 @@ def test_format_transcript_includes_reply_target_id(test_setup):
             "reply_to_user_name": None,
             "text": "and this",
         },
+        {
+            "id": 12,
+            "from_user_name": "Carol",
+            "timestamp_str": "12:02",
+            "reply_to_msg_id": 10,
+            "reply_to_user_name": "Alice",
+            "reply_to_text": "iszonyat erces boszorkany hangon\nuvoltozott valamit egy no romanul a palyaudvaron",
+            "text": "csinalj errol kepet",
+        },
     ])
     assert "(replying to Bob, message ID: 77)" in transcript
     assert "(replying to message ID: 88)" in transcript
+    assert (
+        '(replying to Alice, message ID: 10: "iszonyat erces boszorkany hangon '
+        'uvoltozott valamit egy no romanul a palyaudvaron")'
+    ) in transcript
+
+
+@pytest.mark.asyncio
+async def test_on_message_records_replied_to_text(test_setup):
+    p, s, m, llm, handlers = test_setup
+    s.set_spontaneous_settings(enabled=False)
+
+    mock_reply = MagicMock()
+    mock_reply.message_id = 67835
+    mock_reply.from_user.full_name = "Oshkosh Gosh"
+    mock_reply.text = "iszonyat erces boszorkany hangon uvoltozott valamit egy no romanul a palyaudvaron"
+    mock_reply.caption = None
+    mock_reply.photo = []
+    mock_reply.video = None
+    mock_reply.voice = None
+    mock_reply.document = None
+    mock_reply.sticker = None
+    mock_reply.animation = None
+
+    mock_msg = MagicMock()
+    mock_msg.message_id = 67870
+    mock_msg.from_user.id = 555
+    mock_msg.from_user.full_name = "Norbert"
+    mock_msg.text = "pletyi errol a jelenetrol keszits kepet"
+    mock_msg.caption = None
+    mock_msg.photo = []
+    mock_msg.voice = None
+    mock_msg.audio = None
+    mock_msg.video = None
+    mock_msg.video_note = None
+    mock_msg.document = None
+    mock_msg.sticker = None
+    mock_msg.animation = None
+    mock_msg.reply_to_message = mock_reply
+    mock_msg.entities = []
+    mock_msg.migrate_to_chat_id = None
+    mock_msg.date = None
+
+    mock_chat = MagicMock(id=p.group_chat_id, type="supergroup")
+    mock_update = MagicMock(effective_chat=mock_chat, effective_message=mock_msg, effective_user=mock_msg.from_user)
+    mock_context = MagicMock()
+    mock_context.bot.id = 999999
+    mock_context.bot.username = "pletykas_bot"
+    mock_context.bot.first_name = "Pletykas"
+    mock_context.job_queue.run_once = MagicMock(return_value=MagicMock())
+
+    await handlers.on_message(mock_update, mock_context)
+
+    entry = s.get_chat_history()[-1]
+    assert entry["reply_to_text"] == mock_reply.text
+    assert (
+        '(replying to Oshkosh Gosh, message ID: 67835: "iszonyat erces boszorkany hangon '
+        'uvoltozott valamit egy no romanul a palyaudvaron")'
+    ) in handlers._format_transcript([entry])
 
 
 @pytest.mark.asyncio
