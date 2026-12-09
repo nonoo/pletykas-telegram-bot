@@ -1537,9 +1537,6 @@ This block is internal metadata for later turns and is NEVER shown to the group,
                 input_payload = prompt
 
             generation_config: Dict[str, Any] = {
-                "temperature": 1,
-                "max_output_tokens": 65536,
-                "top_p": 0.95,
                 "thinking_level": self.params.effective_image_thinking_level.lower() if self.params.effective_image_thinking_level else "minimal",
                 "image_config": {
                     "image_size": img_size or "1K",
