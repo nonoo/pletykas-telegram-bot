@@ -189,6 +189,103 @@ async def test_openrouter_app_attribution_headers():
     assert headers["X-OpenRouter-Title"] == "Pletykas"
 
 
+def test_cache_session_key_stable_per_group():
+    p = Params()
+    p.group_chat_id = -1001941958689
+    client = LLMClient(p, StateManager("test.json"))
+    assert client._cache_session_key() == "pletykas-1001941958689"
+
+    p.group_chat_id = 42
+    assert client._cache_session_key() == "pletykas-42"
+    assert len(client._cache_session_key()) <= 64
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_sends_prompt_cache_key_and_session_header():
+    p = Params()
+    p.group_chat_id = -1001941958689
+    p.model_embed_api_base = "https://api.test/v1"
+    p.model_embed_api_key = "embed-key"
+    client = LLMClient(p, StateManager("test.json"))
+    chat_body = json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+    for api_base in ("https://openrouter.ai/api/v1", "https://api.test/v1"):
+        session = _fake_session(lambda url, **kw: _embedding_resp(200, chat_body))
+        with patch.object(client, "_get_session", AsyncMock(return_value=session)):
+            await client._call_openai_compatible(api_base, "key", "model", [{"role": "user", "content": "hi"}])
+        payload = session.post.call_args.kwargs["json"]
+        headers = session.post.call_args.kwargs["headers"]
+        assert payload["prompt_cache_key"] == "pletykas-1001941958689"
+        assert headers["x-session-id"] == "pletykas-1001941958689"
+
+    # Embeddings and OpenAI-compatible image requests mirror the session header.
+    embed_session = _fake_session(lambda url, **kw: _embedding_resp(200, json.dumps({"data": [{"index": 0, "embedding": [1.0]}]})))
+    with patch.object(client, "_get_session", AsyncMock(return_value=embed_session)):
+        await client.embed_texts(["x"])
+    assert embed_session.post.call_args.kwargs["headers"]["x-session-id"] == "pletykas-1001941958689"
+
+    p_img = Params()
+    p_img.group_chat_id = -1001941958689
+    p_img.model_image_name = "openai/gpt-image-1"
+    p_img.model_image_api_base = "https://openrouter.ai/api/v1"
+    p_img.model_image_api_key = "img-key"
+    img_client = LLMClient(p_img, StateManager("test.json"))
+    img_body = json.dumps({"data": [{"b64_json": base64.b64encode(b"img-bytes").decode()}]})
+    img_session = _fake_session(lambda url, **kw: _embedding_resp(200, img_body))
+    with patch.object(img_client, "_get_session", AsyncMock(return_value=img_session)):
+        await img_client.generate_image("a cat")
+    assert img_session.post.call_args.kwargs["headers"]["x-session-id"] == "pletykas-1001941958689"
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_400_retries_without_prompt_cache_key():
+    p = Params()
+    p.group_chat_id = 777
+    client = LLMClient(p, StateManager("test.json"))
+    chat_body = json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+    calls = []
+
+    def post_impl(url, **kw):
+        calls.append(json.loads(json.dumps(kw["json"])))
+        if len(calls) == 1:
+            return _embedding_resp(400, '{"error":{"message":"Unrecognized request argument supplied: prompt_cache_key"}}')
+        return _embedding_resp(200, chat_body)
+
+    session = _fake_session(post_impl)
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)):
+        text, _, _ = await client._call_openai_compatible("https://api.test/v1", "key", "model", [{"role": "user", "content": "hi"}])
+
+    assert text == "ok"
+    assert len(calls) == 2
+    assert calls[0]["prompt_cache_key"] == "pletykas-777"
+    assert "prompt_cache_key" not in calls[1]
+
+
+def test_evaluation_prompt_prefix_is_stable_across_turns():
+    p = Params()
+    client = LLMClient(p, StateManager("test.json"))
+    static = client._build_static_instructions()
+    direct = client._build_trigger_instruction(True, 5)
+    passive = client._build_trigger_instruction(False, 5)
+
+    prompt1 = client._build_user_content_prompt("mem1", "[ID: 1] hi", static, direct)
+    prompt2 = client._build_user_content_prompt("mem2", "[ID: 2] yo", static, passive)
+    image_prompt = client._build_image_evaluation_prompt("mem1", "[ID: 1] hi", "caption", static, direct)
+
+    assert prompt1.startswith(static)
+    assert prompt2.startswith(static)
+    assert image_prompt.startswith(static)
+    assert prompt1.index("[Active Scheduled Reminders & Tasks]") < prompt1.index("[Current Memory]")
+    assert prompt1.index("[Current Memory]") < prompt1.index("[Recent Conversation Transcript]")
+    assert prompt1.index("[Recent Conversation Transcript]") < prompt1.index("[Context Information]")
+    assert prompt1.index("[Context Information]") < prompt1.index("[Instruction]")
+    assert prompt1.endswith(direct)
+    assert prompt2.endswith(passive)
+    assert image_prompt.index("[Photo Caption from User]") < image_prompt.index("[Context Information]")
+    assert image_prompt.index("[Context Information]") < image_prompt.index("[Instruction]")
+    assert image_prompt.endswith(direct)
+
+
 def test_extract_reaction():
     p = Params()
     s = StateManager("test.json")

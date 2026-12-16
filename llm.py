@@ -460,6 +460,13 @@ class LLMClient:
             "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
         }
 
+    def _cache_session_key(self) -> str:
+        """Returns a stable per-conversation key for provider prompt-cache routing."""
+        group_id = str(getattr(self.params, "group_chat_id", "") or "").strip()
+        key = re.sub(r"[^A-Za-z0-9_-]+", "-", f"pletykas-{group_id}")
+        key = re.sub(r"-{2,}", "-", key).strip("-_")
+        return (key or "pletykas")[:64]
+
     def _get_thinking_instruction(self, thinking_level: str) -> str:
         """Returns prompt instruction according to configured thinking level."""
         tl = thinking_level.strip().lower()
@@ -493,9 +500,11 @@ class LLMClient:
         """Calls an OpenAI/DeepSeek compatible /chat/completions endpoint."""
         session = await self._get_session()
         url = api_base.rstrip("/") + "/chat/completions"
+        cache_key = self._cache_session_key()
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "x-session-id": cache_key,
         }
         headers.update(self._openrouter_app_headers(api_base))
         payload = {
@@ -503,6 +512,7 @@ class LLMClient:
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
+            "prompt_cache_key": cache_key,
         }
         tl = thinking_level.strip().lower()
         if tl in ("low", "medium", "high"):
@@ -545,6 +555,12 @@ class LLMClient:
                     payload.pop("reasoning_effort", None)
                     payload.pop("extra_body", None)
                     payload.pop("thinking", None)
+                    retry_needed = True
+
+                # 3. If provider rejects the OpenAI prompt cache routing field
+                if "prompt_cache_key" in payload:
+                    logger.info("Retrying without prompt_cache_key after provider 400 response")
+                    payload.pop("prompt_cache_key", None)
                     retry_needed = True
 
                 if retry_needed:
@@ -621,6 +637,7 @@ class LLMClient:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "x-session-id": self._cache_session_key(),
         }
         headers.update(self._openrouter_app_headers(api_base))
         payload: Dict[str, Any] = {"model": model_name, "input": texts}
@@ -1033,38 +1050,38 @@ class LLMClient:
         return False, ""
 
 
-    def _build_evaluation_instructions(self, is_direct_trigger: bool, talkativeness: int) -> str:
+    def _build_trigger_instruction(self, is_direct_trigger: bool, talkativeness: int) -> str:
         if is_direct_trigger:
-            trigger_instruction = "You are directly addressed or replied to in the chat. Provide your in-character response to the group now."
-        else:
-            if talkativeness <= 2:
-                level_str = (
-                    "EXTREMELY QUIET & PASSIVE. Your default output MUST BE <NO_REPLY> in 95% of cases. "
-                    "Do NOT output a text reply unless someone explicitly mentions you or asks a question directly targeted at you. "
-                    "Do NOT overuse emojis—react with <REACTION:emoji> VERY RARELY (less than 5% of messages). "
-                    "Never do both (text + reaction) when talkativeness is this low."
-                )
-            elif talkativeness <= 4:
-                level_str = (
-                    "Reserved. Default heavily to <NO_REPLY> in most cases (~80%). "
-                    "Only chime in with text or an emoji reaction if a topic directly aligns with your core interests. "
-                    "Prefer <NO_REPLY> over reacting."
-                )
-            elif talkativeness <= 6:
-                level_str = "Balanced (Default). Participate naturally when you have something relevant, witty, or helpful to say. Otherwise output <NO_REPLY>."
-            elif talkativeness <= 8:
-                level_str = "Talkative. Participate actively in group discussions, frequently sharing humor, reactions, gossip, and insights."
-            else:
-                level_str = "Hyperactive & outspoken. Jump into almost every conversation with jokes, gossip, reactions, or banter; rarely stay silent."
-
-            trigger_instruction = (
-                f"You are passively observing the ongoing group chat. Your talkativeness setting is {talkativeness}/10.\n"
-                f"Behavior instructions: {level_str}\n\n"
-                "EVALUATION STEP:\n"
-                "1. Ask yourself: Was I directly mentioned or asked something? If NO, your response should almost certainly be <NO_REPLY>.\n"
-                "2. Choose EXACTLY ONE action: Output <NO_REPLY>, OR output a single <REACTION:emoji>, OR write a text reply. DO NOT combine text and reaction unless explicitly needed."
+            return "You are directly addressed or replied to in the chat. Provide your in-character response to the group now."
+        if talkativeness <= 2:
+            level_str = (
+                "EXTREMELY QUIET & PASSIVE. Your default output MUST BE <NO_REPLY> in 95% of cases. "
+                "Do NOT output a text reply unless someone explicitly mentions you or asks a question directly targeted at you. "
+                "Do NOT overuse emojis—react with <REACTION:emoji> VERY RARELY (less than 5% of messages). "
+                "Never do both (text + reaction) when talkativeness is this low."
             )
+        elif talkativeness <= 4:
+            level_str = (
+                "Reserved. Default heavily to <NO_REPLY> in most cases (~80%). "
+                "Only chime in with text or an emoji reaction if a topic directly aligns with your core interests. "
+                "Prefer <NO_REPLY> over reacting."
+            )
+        elif talkativeness <= 6:
+            level_str = "Balanced (Default). Participate naturally when you have something relevant, witty, or helpful to say. Otherwise output <NO_REPLY>."
+        elif talkativeness <= 8:
+            level_str = "Talkative. Participate actively in group discussions, frequently sharing humor, reactions, gossip, and insights."
+        else:
+            level_str = "Hyperactive & outspoken. Jump into almost every conversation with jokes, gossip, reactions, or banter; rarely stay silent."
 
+        return (
+            f"You are passively observing the ongoing group chat. Your talkativeness setting is {talkativeness}/10.\n"
+            f"Behavior instructions: {level_str}\n\n"
+            "EVALUATION STEP:\n"
+            "1. Ask yourself: Was I directly mentioned or asked something? If NO, your response should almost certainly be <NO_REPLY>.\n"
+            "2. Choose EXACTLY ONE action: Output <NO_REPLY>, OR output a single <REACTION:emoji>, OR write a text reply. DO NOT combine text and reaction unless explicitly needed."
+        )
+
+    def _build_static_instructions(self) -> str:
         image_capability = """[Image Generation & Modification Capability]
 If a user asks you to generate a new image, or asks you to change an existing image (in natural language — they do NOT need to say "edit"; e.g. "make it black and white", "remove the person on the left", "szerkeszd..."):
 Output a special image block:
@@ -1179,10 +1196,7 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 - If you do not want to intervene or say anything at all, output EXACTLY '<NO_REPLY>'.
 - Never explain your decision or output meta-commentary. Speak strictly in character."""
 
-        return f"""[Instruction]
-{trigger_instruction}
-
-{image_capability}
+        return f"""{image_capability}
 
 {image_fetch_section}
 
@@ -1197,18 +1211,23 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 
 {output_rules}"""
 
+    def _build_evaluation_instructions(self, is_direct_trigger: bool, talkativeness: int) -> str:
+        """Returns the full evaluation instructions with the dynamic trigger part first."""
+        static = self._build_static_instructions()
+        trigger = self._build_trigger_instruction(is_direct_trigger, talkativeness)
+        return f"[Instruction]\n{trigger}\n\n{static}"
+
     def _build_user_content_prompt(
         self,
         memory_context: str,
         transcript: str,
-        instructions: str,
+        static_instructions: str,
+        trigger_instruction: str,
     ) -> str:
         current_time_str = self.state.get_current_time_str()
         timezone_str = self.state.get_timezone()
         scheduled_context = self.state.format_scheduled_replies_context()
-        return f"""[Context Information]
-Current Time: {current_time_str}
-Timezone: {timezone_str}
+        return f"""{static_instructions}
 
 [Active Scheduled Reminders & Tasks]
 {scheduled_context}
@@ -1219,21 +1238,35 @@ Timezone: {timezone_str}
 [Recent Conversation Transcript]
 {transcript}
 
-{instructions}"""
+[Context Information]
+Current Time: {current_time_str}
+Timezone: {timezone_str}
+
+[Instruction]
+{trigger_instruction}"""
 
     def _build_image_evaluation_prompt(
         self,
         memory_context: str,
         transcript: str,
         caption: str,
-        instructions: str,
+        static_instructions: str,
+        trigger_instruction: str,
     ) -> str:
         current_time_str = self.state.get_current_time_str()
         timezone_str = self.state.get_timezone()
         scheduled_context = self.state.format_scheduled_replies_context()
-        return f"""[Context Information]
-Current Time: {current_time_str}
-Timezone: {timezone_str}
+        return f"""{static_instructions}
+
+[Attached Image]
+The attached image is the photo uploaded in this turn. Provide its <IMAGE_DESCRIPTION> as required below. If the user asks to change/edit this attached image, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID). If the user instead asks for a new/regenerated image, to rewrite the prompt, or to start over, emit Mode: generate and Source: new — do not use the attached image as an edit source. To see other earlier photos, request them with <FETCH_IMAGE:message_id>.
+
+[Special Image Requirement]
+In addition to your response and/or emoji reaction, you MUST include exactly ONE detailed, objective visual description of this photo, written in English, enclosed in:
+<IMAGE_DESCRIPTION>
+(detailed objective description of image subjects, setting, mood, colors, and key details)
+</IMAGE_DESCRIPTION>
+This block is internal metadata for later turns and is NEVER shown to the group, so do NOT translate it into the chat language and do NOT repeat or duplicate it as chat text, with or without another tag (such as <IMAGE> or <IMAGE:...>).
 
 [Active Scheduled Reminders & Tasks]
 {scheduled_context}
@@ -1247,17 +1280,12 @@ Timezone: {timezone_str}
 [Photo Caption from User]
 {caption if caption else "(no caption provided)"}
 
-[Attached Image]
-The attached image is the photo uploaded in this turn. Provide its <IMAGE_DESCRIPTION> as required below. If the user asks to change/edit this attached image, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID). If the user instead asks for a new/regenerated image, to rewrite the prompt, or to start over, emit Mode: generate and Source: new — do not use the attached image as an edit source. To see other earlier photos, request them with <FETCH_IMAGE:message_id>.
+[Context Information]
+Current Time: {current_time_str}
+Timezone: {timezone_str}
 
-{instructions}
-
-[Special Image Requirement]
-In addition to your response and/or emoji reaction, you MUST include exactly ONE detailed, objective visual description of this photo, written in English, enclosed in:
-<IMAGE_DESCRIPTION>
-(detailed objective description of image subjects, setting, mood, colors, and key details)
-</IMAGE_DESCRIPTION>
-This block is internal metadata for later turns and is NEVER shown to the group, so do NOT translate it into the chat language and do NOT repeat or duplicate it as chat text, with or without another tag (such as <IMAGE> or <IMAGE:...>)."""
+[Instruction]
+{trigger_instruction}"""
 
     async def evaluate_and_reply(
         self,
@@ -1271,8 +1299,11 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
         """Evaluates conversation and produces in-character text, emoji reaction, and/or image generation spec."""
-        primary_instructions = self._build_evaluation_instructions(is_direct_trigger, talkativeness)
-        primary_prompt = self._build_user_content_prompt(memory_context, transcript, primary_instructions)
+        static_instructions = self._build_static_instructions()
+        trigger_instruction = self._build_trigger_instruction(is_direct_trigger, talkativeness)
+        primary_prompt = self._build_user_content_prompt(
+            memory_context, transcript, static_instructions, trigger_instruction
+        )
 
         model_name = self.params.model_name
         api_key = self.params.model_api_key
@@ -1372,8 +1403,7 @@ This block is internal metadata for later turns and is NEVER shown to the group,
                             except Exception as e:
                                 logger.warning("Failed to decode photo bytes from chat history: %s", e)
 
-            large_instructions = self._build_evaluation_instructions(is_direct_trigger, talkativeness)
-            large_prompt = self._build_user_content_prompt(memory_context, transcript, large_instructions)
+            large_prompt = primary_prompt
 
             raw_response, prompt_tokens, completion_tokens = await _invoke_model(
                 large_name, large_key, large_base, large_tl, large_prompt, retry_images
@@ -1498,6 +1528,8 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         active_images = [image_bytes]
         original_label = f"message ID {image_id}" if image_id else "current-turn image"
         active_labels = [original_label]
+        static_instructions = self._build_static_instructions()
+        trigger_instruction = self._build_trigger_instruction(is_direct_trigger, talkativeness)
 
         if not use_large:
             # Setting disabled: try interpreting with the primary (small) model first
@@ -1508,8 +1540,9 @@ This block is internal metadata for later turns and is NEVER shown to the group,
             # Resize image to a smaller dimension to optimize bandwidth/tokens for the small model
             small_image_bytes = compress_image(image_bytes, max_dim=800, quality=80)
 
-            small_instructions = self._build_evaluation_instructions(is_direct_trigger, talkativeness)
-            small_prompt = self._build_image_evaluation_prompt(memory_context, transcript, caption, small_instructions)
+            small_prompt = self._build_image_evaluation_prompt(
+                memory_context, transcript, caption, static_instructions, trigger_instruction
+            )
 
             try:
                 logger.info("Interpreting image using small model '%s'...", small_name)
@@ -1542,8 +1575,9 @@ This block is internal metadata for later turns and is NEVER shown to the group,
             large_key = self.params.effective_large_api_key
             large_base = self.params.effective_large_api_base
             large_thinking = self.params.effective_large_thinking_level
-            large_instructions = self._build_evaluation_instructions(is_direct_trigger, talkativeness)
-            large_prompt = self._build_image_evaluation_prompt(memory_context, transcript, caption, large_instructions)
+            large_prompt = self._build_image_evaluation_prompt(
+                memory_context, transcript, caption, static_instructions, trigger_instruction
+            )
 
             logger.info("Interpreting image using large model '%s'...", large_name)
             resp_text, _, _ = await self._call_vision_model(
@@ -1752,7 +1786,10 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         # 2. OpenAI compatible /images/generations or /images/edits
         if not self._is_genai_model(img_name, img_base):
             session = await self._get_session()
-            headers = {"Authorization": f"Bearer {img_key}"}
+            headers = {
+                "Authorization": f"Bearer {img_key}",
+                "x-session-id": self._cache_session_key(),
+            }
             headers.update(self._openrouter_app_headers(img_base))
 
             if base_image_bytes:
@@ -1881,18 +1918,6 @@ This block is internal metadata for later turns and is NEVER shown to the group,
 
 [Thinking Instruction]
 {self._get_thinking_instruction(self.params.model_thinking_level)}
-[Context Information]
-Current Time: {current_time_str}
-Timezone: {timezone_str}
-
-[Active Scheduled Reminders & Tasks]
-{scheduled_context}
-
-[Current Memory]
-{memory_context}
-
-[Recent Conversation Transcript]
-{transcript}
 
 [Instruction]
 You are initiating a spontaneous conversation or dropping gossip into the Telegram group chat unprompted.
@@ -1907,7 +1932,20 @@ Options:
 - Option 3
 </POLL>
 CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Question:' and 'Options:' and tag names '<POLL>' and '</POLL>' verbatim. NEVER translate these keywords into Hungarian or any other language (e.g. NEVER write 'Kérdés:' or 'Opciók:'), even though the question text and options themselves are in the chat language.
-Rules: Do not refer to yourself as an AI or mention that this is automated. Speak in character."""
+Rules: Do not refer to yourself as an AI or mention that this is automated. Speak in character.
+
+[Active Scheduled Reminders & Tasks]
+{scheduled_context}
+
+[Current Memory]
+{memory_context}
+
+[Recent Conversation Transcript]
+{transcript}
+
+[Context Information]
+Current Time: {current_time_str}
+Timezone: {timezone_str}"""
 
         model_name = self.params.model_name
         api_key = self.params.model_api_key
@@ -1961,9 +1999,10 @@ Rules: Do not refer to yourself as an AI or mention that this is automated. Spea
 [Thinking Instruction]
 {self._get_thinking_instruction(self.params.model_thinking_level)}
 
-[Context Information]
-Current Time: {current_time_str}
-Timezone: {timezone_str}
+[Instruction]
+A previously scheduled reminder or check has triggered. Deliver your message, reminder, or conversational contribution to the Telegram group chat based on the task description below.
+Speak naturally in character as Pletykas, matching the ongoing tone and language of the group.
+Do not mention timers, automation, scheduled jobs, or AI mechanisms. Speak directly and naturally as a group member fulfilling what was promised or checking in.
 
 [Active Scheduled Reminders & Tasks]
 {scheduled_context}
@@ -1979,10 +2018,9 @@ Type: {scheduled_type}
 Task Description:
 {scheduled_description}
 
-[Instruction]
-A previously scheduled reminder or check has triggered. Deliver your message, reminder, or conversational contribution to the Telegram group chat based on the task description above.
-Speak naturally in character as Pletykas, matching the ongoing tone and language of the group.
-Do not mention timers, automation, scheduled jobs, or AI mechanisms. Speak directly and naturally as a group member fulfilling what was promised or checking in."""
+[Context Information]
+Current Time: {current_time_str}
+Timezone: {timezone_str}"""
 
         model_name = self.params.model_name
         api_key = self.params.model_api_key
