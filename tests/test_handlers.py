@@ -853,6 +853,7 @@ async def test_photo_reply_and_reference_triggers_vision(test_setup):
     mock_bot = MagicMock()
     mock_bot.id = 9999
     mock_bot.first_name = "Pletykas"
+    mock_bot.username = "pletykas_bot"
     mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=3001))
     mock_context = MagicMock(bot=mock_bot)
 
@@ -870,7 +871,7 @@ async def test_photo_reply_and_reference_triggers_vision(test_setup):
     }
     s.append_chat_message(photo_msg)
 
-    # 1. User sends a follow-up text asking about the picture: "szoval mi van a kepen?"
+    # User sends a follow-up text asking about the picture: "szoval mi van a kepen?"
     text_msg = {
         "id": 101,
         "from_user_id": 1,
@@ -880,17 +881,21 @@ async def test_photo_reply_and_reference_triggers_vision(test_setup):
     }
     s.append_chat_message(text_msg)
 
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=("Két cica van a képen!", None, None, "Két cica", None))) as mock_vision:
+    # The text model decides it needs the earlier photo and requests it from the bot.
+    with patch.object(llm, "_call_openai_compatible", AsyncMock(return_value=("<FETCH_IMAGE:100>", 10, 5))), \
+         patch.object(llm, "_call_vision_model", AsyncMock(return_value=("Két cica van a képen!", 50, 10))) as mock_vision, \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")):
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=101)
         mock_vision.assert_awaited_once()
         kwargs = mock_vision.call_args.kwargs
         assert kwargs["image_bytes"] == b"fake-photo-data"
-        assert kwargs["caption"] == "szoval mi van a kepen?"
+        assert "[Requested Images]" in kwargs["user_content_prompt"]
+        assert "requested message ID 100" in kwargs["user_content_prompt"]
         mock_bot.send_message.assert_awaited()
         assert "Két cica van a képen!" in mock_bot.send_message.call_args.kwargs["text"]
 
 @pytest.mark.asyncio
-async def test_image_modify_via_multimodal_vision(test_setup):
+async def test_image_modify_via_text_model_source_id(test_setup):
     import base64
     from PIL import Image
     import io
@@ -932,23 +937,25 @@ async def test_image_modify_via_multimodal_vision(test_setup):
     }
     s.append_chat_message(req_msg)
 
-    vision_eval = (
+    eval_result = (
         None,
         ("😈", None),
         {
             "prompt": "Smiling RoboCop with hair",
             "caption": "Itt a vigyorgó robocop!",
-            "source": "reply",
+            "source": "63612",
             "mode": "modify",
         },
-        "RoboCop action figure",
         None,
     )
 
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)), \
+    with patch.object(llm, "describe_and_reply_image", AsyncMock()) as mock_vision, \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=fake_img_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=63613)
 
+        mock_vision.assert_not_awaited()
         # Verify reaction was dispatched
         mock_bot.set_message_reaction.assert_awaited_once()
         assert mock_bot.set_message_reaction.call_args.kwargs["reaction"][0].emoji == "😈"
@@ -986,10 +993,9 @@ def _photo_history_entry(msg_id: int, color: str, text: str = "[Photo]") -> dict
 
 @pytest.mark.asyncio
 async def test_image_source_id_overrides_vision_photo(test_setup):
-    """An explicit Source ID must win over the heuristic photo attached to the vision request."""
+    """An explicit Source ID resolves the requested history photo, not the newest one."""
     p, s, m, llm, handlers = test_setup
     cat_bytes = _tiny_png("red")
-    dog_bytes = _tiny_png("blue")
     out_bytes = _tiny_png("green")
 
     mock_bot = MagicMock()
@@ -1010,25 +1016,25 @@ async def test_image_source_id_overrides_vision_photo(test_setup):
         "media_type": "none",
     })
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
         {"prompt": "make the cat green", "caption": "Done", "source": "100", "mode": "modify"},
-        "a red cat",
         None,
     )
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)) as mock_vision, \
+    with patch.object(llm, "describe_and_reply_image", AsyncMock()) as mock_vision, \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=300)
 
-    mock_vision.assert_awaited_once()
-    assert mock_vision.call_args.kwargs["image_bytes"] == dog_bytes
+    mock_vision.assert_not_awaited()
     assert mock_gen.call_args.kwargs["base_image_bytes"] == cat_bytes
 
 
 @pytest.mark.asyncio
-async def test_plain_followup_after_photo_attaches_image(test_setup):
-    """A photo followed immediately by 'make it ...' must attach the image without an image keyword."""
+async def test_plain_followup_after_photo_uses_source_id(test_setup):
+    """A photo followed by 'make it ...' is handled by the text model using the photo's Source ID."""
     p, s, m, llm, handlers = test_setup
     photo_bytes = _tiny_png("red")
     out_bytes = _tiny_png("green")
@@ -1050,25 +1056,25 @@ async def test_plain_followup_after_photo_attaches_image(test_setup):
         "media_type": "none",
     })
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
-        {"prompt": "black and white photo", "caption": "Done", "source": "reply", "mode": "modify"},
-        "a red cat",
+        {"prompt": "black and white photo", "caption": "Done", "source": "150", "mode": "modify"},
         None,
     )
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)) as mock_vision, \
+    with patch.object(llm, "describe_and_reply_image", AsyncMock()) as mock_vision, \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=151)
 
-    mock_vision.assert_awaited_once()
-    assert mock_vision.call_args.kwargs["image_bytes"] == photo_bytes
+    mock_vision.assert_not_awaited()
     assert mock_gen.call_args.kwargs["base_image_bytes"] == photo_bytes
 
 
 @pytest.mark.asyncio
 async def test_reply_chain_to_photo_attaches_image(test_setup):
-    """Replying to a text reply under a photo still resolves the original photo."""
+    """Replying to a text reply under a photo still resolves the original photo for Source: reply."""
     p, s, m, llm, handlers = test_setup
     photo_bytes = _tiny_png("red")
     out_bytes = _tiny_png("green")
@@ -1101,19 +1107,20 @@ async def test_reply_chain_to_photo_attaches_image(test_setup):
         "reply_to_user_name": "Pletykas",
     })
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
         {"prompt": "make the cat green", "caption": "Done", "source": "reply", "mode": "modify"},
-        "a red cat",
         None,
     )
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)) as mock_vision, \
+    with patch.object(llm, "describe_and_reply_image", AsyncMock()) as mock_vision, \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)) as mock_text, \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=602)
 
-    mock_vision.assert_awaited_once()
-    assert mock_vision.call_args.kwargs["image_bytes"] == photo_bytes
+    mock_vision.assert_not_awaited()
+    assert mock_text.call_args.kwargs["photo_resolver"]("600") == photo_bytes
     assert mock_gen.call_args.kwargs["base_image_bytes"] == photo_bytes
 
 
@@ -1180,7 +1187,7 @@ async def test_on_message_caches_replied_to_photo(test_setup):
 @pytest.mark.asyncio
 async def test_reply_to_evicted_photo_edits_that_photo_not_newest_generated_image(test_setup):
     """Regression (log 2026-11-10): a reply to an old photo must edit that photo, not the
-    bot's most recent generated image, which used to be attached by the burst heuristic."""
+    bot's most recent generated image."""
     p, s, m, llm, handlers = test_setup
     garage_bytes = _tiny_png("red")
     chicken_bytes = _tiny_png("blue")
@@ -1216,7 +1223,7 @@ async def test_reply_to_evicted_photo_edits_that_photo_not_newest_generated_imag
     })
     handlers._cache_reply_photo("66814", base64.b64encode(garage_bytes).decode("utf-8"))
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
         {
@@ -1225,14 +1232,16 @@ async def test_reply_to_evicted_photo_edits_that_photo_not_newest_generated_imag
             "source": "reply",
             "mode": "modify",
         },
-        "a garage door",
         None,
     )
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)) as mock_vision, \
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)) as mock_text, \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=66843)
 
-    assert mock_vision.call_args.kwargs["image_bytes"] == garage_bytes
+    resolver = mock_text.call_args.kwargs["photo_resolver"]
+    assert resolver("66814") == garage_bytes
+    assert resolver("66842") == chicken_bytes
     assert mock_gen.call_args.kwargs["base_image_bytes"] == garage_bytes
 
 
@@ -1269,6 +1278,148 @@ async def test_unresolved_reply_does_not_attach_unrelated_photo(test_setup):
     mock_vision.assert_not_awaited()
     mock_text.assert_awaited_once()
     mock_bot.send_photo.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_regenerate_request_does_not_attach_previous_generated_image(test_setup):
+    """A rewrite-prompt/regenerate request must not auto-attach the previous generated image."""
+    p, s, m, llm, handlers = test_setup
+    generated_bytes = _tiny_png("blue")
+    out_bytes = _tiny_png("green")
+
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_photo = AsyncMock(return_value=MagicMock(message_id=68841))
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=68842))
+    mock_bot.send_chat_action = AsyncMock()
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 68839,
+        "from_user_id": 9999,
+        "from_user_name": "Pletykas",
+        "text": "[Generated Image: ugly 1998 PC game screenshot] Tessék",
+        "media_type": "photo",
+        "media_b64": base64.b64encode(generated_bytes).decode("utf-8"),
+        "reply_to_msg_id": 68837,
+    })
+    s.append_chat_message({
+        "id": 68840,
+        "from_user_id": 1,
+        "from_user_name": "User",
+        "text": "pletyi ird at teljesen a kibaszott promptodat mert teljesen rossz a megkozelites, generald ujra",
+        "media_type": "none",
+    })
+
+    eval_result = (
+        None,
+        None,
+        {"prompt": "A completely new prompt", "caption": "Új kép", "source": "new", "mode": "generate"},
+        None,
+    )
+    with patch.object(llm, "describe_and_reply_image", AsyncMock()) as mock_vision, \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=68840)
+
+    mock_vision.assert_not_awaited()
+    mock_gen.assert_awaited_once()
+    assert mock_gen.call_args.kwargs["base_image_bytes"] is None
+
+
+@pytest.mark.asyncio
+async def test_model_requests_previous_generated_image_for_edit(test_setup):
+    """The model requests the last generated image, sees it, then emits a modify action for it."""
+    p, s, m, llm, handlers = test_setup
+    generated_bytes = _tiny_png("blue")
+    out_bytes = _tiny_png("green")
+
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.username = "pletykas_bot"
+    mock_bot.send_photo = AsyncMock(return_value=MagicMock(message_id=68841))
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=68842))
+    mock_bot.send_chat_action = AsyncMock()
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 68839,
+        "from_user_id": 9999,
+        "from_user_name": "Pletykas",
+        "text": "[Generated Image: ugly 1998 PC game screenshot] Tessék",
+        "media_type": "photo",
+        "media_b64": base64.b64encode(generated_bytes).decode("utf-8"),
+        "reply_to_msg_id": 68837,
+    })
+    s.append_chat_message({
+        "id": 68840,
+        "from_user_id": 1,
+        "from_user_name": "User",
+        "text": "pletyi legyen kicsit sötétebb",
+        "media_type": "none",
+    })
+
+    vision_response = (
+        "<GENERATE_IMAGE>\n"
+        "Prompt: Make the scene darker\n"
+        "Caption: Sötétebb lett\n"
+        "Source: 68839\n"
+        "Mode: modify\n"
+        "</GENERATE_IMAGE>"
+    )
+    with patch.object(llm, "_call_openai_compatible", AsyncMock(return_value=("<FETCH_IMAGE:68839>", 10, 5))), \
+         patch.object(llm, "_call_vision_model", AsyncMock(return_value=(vision_response, 50, 10))) as mock_vision, \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=68840)
+
+    mock_vision.assert_awaited_once()
+    vision_kwargs = mock_vision.call_args.kwargs
+    assert vision_kwargs["image_bytes"] == generated_bytes
+    assert "requested message ID 68839" in vision_kwargs["user_content_prompt"]
+    assert mock_gen.call_args.kwargs["base_image_bytes"] == generated_bytes
+
+
+@pytest.mark.asyncio
+async def test_model_requests_multiple_previous_photos(test_setup):
+    """The model can request several earlier photos in one turn and receives them in order."""
+    p, s, m, llm, handlers = test_setup
+    red_bytes = _tiny_png("red")
+    blue_bytes = _tiny_png("blue")
+
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.username = "pletykas_bot"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=68900))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message(_photo_history_entry(100, "red", "[Photo: a red cat]"))
+    s.append_chat_message(_photo_history_entry(200, "blue", "[Photo: a blue dog]"))
+    s.append_chat_message({
+        "id": 300,
+        "from_user_id": 1,
+        "from_user_name": "User",
+        "text": "pletyi hasonlitsd ossze a ket kepet",
+        "media_type": "none",
+    })
+
+    with patch.object(llm, "_call_openai_compatible", AsyncMock(return_value=("<FETCH_IMAGE:100, 200>", 10, 5))), \
+         patch.object(llm, "_call_vision_model", AsyncMock(return_value=("A kutya nagyobb, mint a cica.", 50, 10))) as mock_vision, \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=300)
+
+    mock_vision.assert_awaited_once()
+    vision_kwargs = mock_vision.call_args.kwargs
+    assert vision_kwargs["image_bytes"] == red_bytes
+    assert vision_kwargs["extra_image_bytes"] == [blue_bytes]
+    assert "requested message ID 100" in vision_kwargs["user_content_prompt"]
+    assert "requested message ID 200" in vision_kwargs["user_content_prompt"]
+    mock_bot.send_message.assert_awaited_once()
+    assert "A kutya nagyobb" in mock_bot.send_message.call_args.kwargs["text"]
 
 
 @pytest.mark.asyncio
@@ -1364,8 +1515,8 @@ async def test_execute_evaluation_annotation_dialect_posts_image(test_setup):
 
 
 @pytest.mark.asyncio
-async def test_image_mode_edit_alias_uses_detected_photo(test_setup):
-    """Mode drift ('edit' instead of 'modify') must still load the photo shown to the model."""
+async def test_image_mode_edit_alias_uses_source_id(test_setup):
+    """Mode drift ('edit' instead of 'modify') must still load the referenced Source photo."""
     p, s, m, llm, handlers = test_setup
     photo_bytes = _tiny_png("purple")
     out_bytes = _tiny_png("orange")
@@ -1387,14 +1538,14 @@ async def test_image_mode_edit_alias_uses_detected_photo(test_setup):
         "media_type": "none",
     })
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
-        {"prompt": "make the cat orange", "caption": "Done", "source": "new", "mode": "edit"},
-        "a purple cat",
+        {"prompt": "make the cat orange", "caption": "Done", "source": "201", "mode": "edit"},
         None,
     )
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)), \
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(return_value=out_bytes)) as mock_gen:
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=202)
 
@@ -1609,15 +1760,15 @@ async def test_image_safety_block_replies_in_character(test_setup):
         "media_type": "none",
     })
 
-    vision_eval = (
+    eval_result = (
         None,
         None,
-        {"prompt": "Evil doctor portrait", "caption": "", "source": "reply", "mode": "modify"},
-        "two guys on a plane",
+        {"prompt": "Evil doctor portrait", "caption": "", "source": "63612", "mode": "modify"},
         None,
     )
 
-    with patch.object(llm, "describe_and_reply_image", AsyncMock(return_value=vision_eval)), \
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
          patch.object(llm, "generate_image", AsyncMock(side_effect=ImageSafetyBlockedError("blocked due to safety violations"))):
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=63613)
 

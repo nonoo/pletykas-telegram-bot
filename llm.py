@@ -6,7 +6,7 @@ import logging
 import re
 import sys
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 from google import genai
@@ -31,6 +31,8 @@ OPENROUTER_APP_REFERER = "https://github.com/nonoo/pletykas-telegram-bot/"
 OPENROUTER_APP_TITLE = "Pletykas"
 
 _WEB_TOOL_TAG_RE = re.compile(r"<(?:WEB_SEARCH|FETCH_URL):\s*[^>]*>", re.IGNORECASE)
+_IMAGE_FETCH_TAG_RE = re.compile(r"<FETCH_IMAGE:\s*[^>]*>", re.IGNORECASE)
+IMAGE_FETCH_MAX_PER_TURN = 3
 
 # Decision tokens the model may emit next to other protocol blocks (e.g. <NO_REPLY> + <IMAGE_DESCRIPTION>).
 _DECISION_TAG_RE = re.compile(r"<(?:NO_REPLY|RETRY_WITH_LARGE_MODEL|NEED_LARGE_MODEL)(?::\s*[^>]*?)?>", re.IGNORECASE)
@@ -117,6 +119,7 @@ def sanitize_reply_text(text: str) -> str:
     cleaned = _IMAGE_BLOCK_DRIFT_RE.sub("", cleaned)
     cleaned = _STRAY_IMAGE_TAG_RE.sub("", cleaned)
     cleaned = _WEB_TOOL_TAG_RE.sub("", cleaned)
+    cleaned = _IMAGE_FETCH_TAG_RE.sub("", cleaned)
     cleaned = _TOOL_CALL_BLOCK_RE.sub("", cleaned)
     cleaned = _TOOL_CALL_TOKEN_RE.sub("", cleaned)
     cleaned = _LEFTOVER_BLOCK_RE.sub("", cleaned)
@@ -904,6 +907,97 @@ class LLMClient:
         cleaned = _WEB_TOOL_TAG_RE.sub("", text)
         return cleaned.strip(), [q for q in queries if q], [u for u in urls if u]
 
+    def _extract_image_requests(self, text: str) -> Tuple[str, List[str]]:
+        """Extracts <FETCH_IMAGE:id[,id...]> tags and strips them from text."""
+        if not text:
+            return text, []
+        image_ids: List[str] = []
+        for raw in re.findall(r"<FETCH_IMAGE:\s*([^>]+)>", text, re.IGNORECASE):
+            for token in re.split(r"[\s,;]+", raw.strip()):
+                token = token.strip().lstrip("#")
+                if token.isdigit() and token not in image_ids:
+                    image_ids.append(token)
+        cleaned = _IMAGE_FETCH_TAG_RE.sub("", text)
+        return cleaned.strip(), image_ids[:IMAGE_FETCH_MAX_PER_TURN]
+
+    def _resolve_requested_images(
+        self,
+        image_ids: List[str],
+        photo_resolver: Optional[Callable[[str], Optional[bytes]]],
+    ) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+        """Loads requested photos by message ID from the resolver and chat history."""
+        resolved: List[Tuple[str, bytes]] = []
+        missing: List[str] = []
+        history: Optional[List[Dict[str, Any]]] = None
+        for image_id in image_ids:
+            data: Optional[bytes] = None
+            if photo_resolver is not None:
+                try:
+                    data = photo_resolver(image_id)
+                except Exception as e:
+                    logger.warning("Photo resolver failed for image ID %s: %s", image_id, e)
+            if not data:
+                if history is None:
+                    history = self.state.get_chat_history()
+                for item in reversed(history):
+                    if str(item.get("id")) != image_id or item.get("media_type") != "photo":
+                        continue
+                    b64 = item.get("media_b64")
+                    if not b64:
+                        continue
+                    try:
+                        data = base64.b64decode(b64)
+                    except (TypeError, ValueError):
+                        data = None
+                    break
+            if data:
+                resolved.append((image_id, data))
+            else:
+                missing.append(image_id)
+        return resolved, missing
+
+    def _build_tool_followup_prompt(
+        self,
+        active_prompt: str,
+        tool_results: str,
+        resolved_images: List[Tuple[str, bytes]],
+        missing_ids: List[str],
+        existing_labels: List[str],
+        requested_ids: List[str],
+    ) -> str:
+        """Builds the single follow-up prompt for web tool and/or image fetch results."""
+        sections: List[str] = [active_prompt]
+        if tool_results:
+            sections.append(f"[Web Tool Results]\n{tool_results}")
+        if requested_ids:
+            lines = ["[Requested Images]"]
+            labels = list(existing_labels) + [
+                f"requested message ID {image_id}" for image_id, _ in resolved_images
+            ]
+            if labels:
+                lines.append(
+                    "Attached images in order: "
+                    + "; ".join(f"Image {i + 1}: {label}" for i, label in enumerate(labels))
+                )
+            else:
+                lines.append("No requested images could be attached.")
+            if missing_ids:
+                lines.append("Unavailable requested IDs (not found): " + ", ".join(missing_ids))
+            if resolved_images:
+                lines.append(
+                    "Use the attached requested image(s) to answer and decide your action. "
+                    "When editing one of them with <GENERATE_IMAGE>, set Source to its message ID; "
+                    "for a fresh/regenerated image use Mode: generate and Source: new."
+                )
+            sections.append("\n".join(lines))
+        sections.append(
+            "[Instruction]\nThe tool/image results above answer your request. "
+            "Now write your normal in-character reply to the group incorporating them "
+            "(or emit your <GENERATE_IMAGE> action). "
+            "Do NOT output any further <WEB_SEARCH:...>, <FETCH_URL:...>, or <FETCH_IMAGE:...> tags in this turn."
+        )
+        return "\n\n".join(sections)
+
     async def _run_web_tools(self, queries: List[str], urls: List[str]) -> str:
         """Executes web searches and page fetches, returning a formatted results block."""
         session = await self._get_session()
@@ -977,14 +1071,26 @@ Output a special image block:
 <GENERATE_IMAGE>
 Prompt: <detailed English visual prompt describing the desired image or modifications>
 Caption: <your in-character message or response in the chat language to accompany the image>
-Source: <message ID of the referenced image in the transcript, or 'reply' if the trigger message replies to a photo, or 'new' for a fresh image>
-Mode: <'modify' if changing an existing image, or 'generate' if creating a new image>
+Source: <message ID of the image the user asks to edit, 'reply' if the trigger message replies to that photo, or 'new' for a fresh image>
+Mode: <'modify' only when changing an existing image, or 'generate' when creating a new or regenerated image>
 </GENERATE_IMAGE>
 Rules:
-- When modifying an image, set Mode to modify and set Source to the referenced image's message ID (or 'reply' when the trigger is a reply to that photo).
-- Use Source: new only for a completely fresh image with no existing source.
-- When several images exist, use the message ID from the transcript that matches the user's reference; do not blindly use the newest or most recent one.
+- Use Mode: modify and set Source to the referenced image's message ID (or 'reply' when the trigger is a reply to that photo) ONLY when the user asks to edit/change that existing image. Keep the existing image as the base and describe only the changes in Prompt.
+- Use Mode: generate with Source: new for a completely new image, and whenever the user asks to regenerate/redo/start over, rewrite your prompt, or make a fresh/different image (even if earlier images exist in the transcript). Do NOT set Source to a previous image merely because one exists.
+- A previous bot-generated image is an edit source only when the user explicitly asks to modify that image; a request to rewrite the prompt and generate again is a fresh generation (Mode: generate, Source: new), not an edit.
+- If you need to see an earlier image before writing the prompt or deciding, request it with <FETCH_IMAGE:message_id> first. You do not need to fetch an image just to set Source to its message ID.
+- When several images exist and the user asks to edit one, use the message ID from the transcript that matches the user's reference; do not blindly use the newest or most recent one.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Prompt:', 'Caption:', 'Source:', 'Mode:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
+        image_fetch_section = """[Image Fetching Capability]
+If you need to see one or more earlier photos/images from the conversation (to understand what the user refers to, compare images, or write an accurate edit prompt), request them from the bot by outputting only the tag(s) in this turn:
+<FETCH_IMAGE:message_id>
+You may request multiple images by repeating the tag or separating IDs with commas:
+<FETCH_IMAGE:68823>
+<FETCH_IMAGE:68839>
+(up to 3 images per turn; use message IDs from the [ID: ...] markers in the transcript)
+The bot will attach the requested photos and call you again with them. After that follow-up, produce your normal in-character response, reaction, or <GENERATE_IMAGE> action. If an ID cannot be found, the follow-up tells you.
+Do NOT output any other text or tags in the same turn as <FETCH_IMAGE:...>. Do not request images when the transcript descriptions are sufficient.
+CRITICAL PROTOCOL RULE: You MUST always keep the exact tag name '<FETCH_IMAGE:...>' verbatim. NEVER translate it into Hungarian or any other language."""
         schedule_section = """[Scheduled Replies & Reminders]
 If a user asks you to remind them, check something later, or schedule a periodic message/check:
 1. For one-shot replies/reminders:
@@ -1066,7 +1172,7 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 - When scheduling or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
 - When clearing or updating memory via `<FORGET>`, you MUST provide an in-character text confirmation in addition to the `<FORGET>` block.
 - When creating a poll via `<POLL>`, you may include an introductory in-character text message in addition to the `<POLL>` block.
-- PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Source:', 'Mode:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.
+- PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <FETCH_IMAGE:...>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Source:', 'Mode:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.
 - TRANSCRIPT ANNOTATION RULE: bracketed notes in the transcript such as '[Photo] …', '[Photo: …] …', '[Generated Image: …] …', '[Poll: …] …' or '[Voice message …] …' are system annotations describing media that was ALREADY sent. They are NOT a message format: NEVER write them in your reply. To send an image you MUST use the <GENERATE_IMAGE> block described above.
 - STRICT REACTION RULE: Do NOT use <REACTION:emoji> as a passive default. When talkativeness is low, '<NO_REPLY>' MUST be heavily preferred over reacting in 95% of cases. Only react if a message genuinely warrants a strong reaction.
 - To react with an emoji, include `<REACTION:emoji>` (e.g. `<REACTION:🔥>` or `<REACTION:🤣:1042>`). You MUST only use standard Telegram reaction emojis: 👍, 👎, ❤, 🔥, 🥰, 👏, 😁, 🤔, 🤯, 😱, 🤬, 😢, 🎉, 🤩, 🤮, 💩, 🙏, 👌, 🕊, 🤡, 🥱, 🥴, 😍, 🐳, 💯, 🤣, ⚡, 🏆, 💔, 🤨, 😐, 🍓, 🍾, 💋, 😈, 😴, 😭, 🤓, 👻, 👀, 🎃, 🙈, 😇, 😨, 🤝, 🤗, 🫡, 🤪, 🗿, 🆒, 💘, 🦄, 😘, 😎, 👾, 🤷, 😡. Note: Telegram does not support smirks (😏), winks (😉), or laughs (😂, 😄) as reactions; for cheeky/smug/flirty reactions use 😈, 😎, 💅, or 😘 instead.{escalation_rule}
@@ -1077,6 +1183,8 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 {trigger_instruction}
 
 {image_capability}
+
+{image_fetch_section}
 
 {schedule_section}
 
@@ -1140,7 +1248,7 @@ Timezone: {timezone_str}
 {caption if caption else "(no caption provided)"}
 
 [Attached Image]
-The attached image is the image the user is talking about in this turn. If the user asks to change it in any way, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID).
+The attached image is the photo uploaded in this turn. Provide its <IMAGE_DESCRIPTION> as required below. If the user asks to change/edit this attached image, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID). If the user instead asks for a new/regenerated image, to rewrite the prompt, or to start over, emit Mode: generate and Source: new — do not use the attached image as an edit source. To see other earlier photos, request them with <FETCH_IMAGE:message_id>.
 
 {instructions}
 
@@ -1160,6 +1268,7 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         is_direct_trigger: bool,
         talkativeness: int = 5,
         image_bytes: Optional[bytes] = None,
+        photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
         """Evaluates conversation and produces in-character text, emoji reaction, and/or image generation spec."""
         primary_instructions = self._build_evaluation_instructions(is_direct_trigger, talkativeness)
@@ -1179,16 +1288,18 @@ This block is internal metadata for later turns and is NEVER shown to the group,
             m_base: str,
             m_tl: str,
             prompt_text: str,
-            img_bytes: Optional[bytes] = None,
+            images: Optional[List[bytes]] = None,
         ) -> Tuple[str, int, int]:
-            if img_bytes:
+            img_list = [img for img in (images or []) if img]
+            if img_list:
                 try:
                     return await self._call_vision_model(
                         model_name=m_name,
                         api_key=m_key,
                         api_base=m_base,
                         thinking_level=m_tl,
-                        image_bytes=img_bytes,
+                        image_bytes=img_list[0],
+                        extra_image_bytes=img_list[1:] or None,
                         system_prompt=system_prompt,
                         user_content_prompt=prompt_text,
                     )
@@ -1218,14 +1329,16 @@ This block is internal metadata for later turns and is NEVER shown to the group,
                 )
 
         # 1. Primary (small) model invocation
+        primary_images = [image_bytes] if image_bytes else []
         raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-            model_name, api_key, api_base, self.params.model_thinking_level, primary_prompt, image_bytes
+            model_name, api_key, api_base, self.params.model_thinking_level, primary_prompt, primary_images
         )
 
-        # Tracks the model/prompt that produced the latest response (for the web tool follow-up round)
+        # Tracks the model/prompt/images that produced the latest response (for the follow-up round)
         active_model = (model_name, api_key, api_base, self.params.model_thinking_level)
         active_prompt = primary_prompt
-        active_img_bytes = image_bytes
+        active_images = primary_images
+        active_labels = ["current-turn image"] if primary_images else []
 
         # 2. Check if primary model indicated incapability (e.g. cannot interpret image / needs large model)
         needs_retry, retry_reason = self._check_incapable_retry(raw_response)
@@ -1240,15 +1353,20 @@ This block is internal metadata for later turns and is NEVER shown to the group,
                 retry_reason,
                 large_name,
             )
-            retry_img_bytes = image_bytes
-            if not retry_img_bytes:
+            retry_images: List[bytes] = []
+            retry_labels: List[str] = []
+            if image_bytes:
+                retry_images = [image_bytes]
+                retry_labels = ["current-turn image"]
+            else:
                 reason_lower = (retry_reason or "").lower()
                 vision_keywords = ["image", "vision", "photo", "kép", "kep", "fotó", "foto"]
                 if any(kw in reason_lower for kw in vision_keywords):
                     for item in reversed(self.state.get_chat_history()):
                         if item.get("media_type") == "photo" and item.get("media_b64"):
                             try:
-                                retry_img_bytes = base64.b64decode(item["media_b64"])
+                                retry_images = [base64.b64decode(item["media_b64"])]
+                                retry_labels = [f"message ID {item.get('id')}"]
                                 logger.info("Retrieved recent photo from chat history (ID: %s) to pass to large model", item.get("id"))
                                 break
                             except Exception as e:
@@ -1258,26 +1376,32 @@ This block is internal metadata for later turns and is NEVER shown to the group,
             large_prompt = self._build_user_content_prompt(memory_context, transcript, large_instructions)
 
             raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-                large_name, large_key, large_base, large_tl, large_prompt, retry_img_bytes
+                large_name, large_key, large_base, large_tl, large_prompt, retry_images
             )
             active_model = (large_name, large_key, large_base, large_tl)
             active_prompt = large_prompt
-            active_img_bytes = retry_img_bytes
+            active_images = retry_images
+            active_labels = retry_labels
 
-        # 3. Web tool round: execute <WEB_SEARCH:...> / <FETCH_URL:...> tags if the model requested tools
+        # 3. Tool round: execute <WEB_SEARCH:...>, <FETCH_URL:...>, and <FETCH_IMAGE:...> requests
         _, tool_queries, tool_urls = self._extract_web_tools(raw_response)
-        if tool_queries or tool_urls:
-            tool_results = await self._run_web_tools(tool_queries, tool_urls)
-            followup_prompt = (
-                f"{active_prompt}\n\n[Web Tool Results]\n{tool_results}\n\n"
-                "[Instruction]\nThe tool results above answer your tool request. "
-                "Now write your normal in-character reply to the group incorporating them. "
-                "Do NOT output any further <WEB_SEARCH:...> or <FETCH_URL:...> tags in this turn."
+        _, requested_ids = self._extract_image_requests(raw_response)
+        if tool_queries or tool_urls or requested_ids:
+            tool_results = (
+                await self._run_web_tools(tool_queries, tool_urls)
+                if (tool_queries or tool_urls)
+                else ""
             )
+            resolved_images, missing_ids = self._resolve_requested_images(requested_ids, photo_resolver)
+            followup_prompt = self._build_tool_followup_prompt(
+                active_prompt, tool_results, resolved_images, missing_ids, active_labels, requested_ids
+            )
+            followup_images = active_images + [img for _, img in resolved_images]
             raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-                *active_model, followup_prompt, active_img_bytes
+                *active_model, followup_prompt, followup_images
             )
             raw_response = _WEB_TOOL_TAG_RE.sub("", raw_response)
+            raw_response = _IMAGE_FETCH_TAG_RE.sub("", raw_response)
 
         raw_trimmed = raw_response.strip()
         if raw_trimmed == "<NO_REPLY>":
@@ -1316,30 +1440,31 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         image_bytes: bytes,
         system_prompt: str,
         user_content_prompt: str,
+        extra_image_bytes: Optional[List[bytes]] = None,
     ) -> Tuple[str, int, int]:
-        """Dispatches an image and prompt to either Google GenAI or OpenAI-compatible vision endpoint."""
+        """Dispatches one or more images and a prompt to a Google GenAI or OpenAI-compatible vision endpoint."""
+        all_images = [image_bytes] + [img for img in (extra_image_bytes or []) if img]
         thinking_inst = self._get_thinking_instruction(thinking_level)
         system_instruction = f"{system_prompt}\n\n[Thinking Instruction]\n{thinking_inst}"
         if self._is_genai_model(model_name, api_base):
-            part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+            parts = [types.Part.from_bytes(data=img, mime_type="image/jpeg") for img in all_images]
             return await self._call_genai(
                 api_key=api_key,
                 model_name=model_name,
-                contents=[part, user_content_prompt],
+                contents=[*parts, user_content_prompt],
                 system_instruction=system_instruction,
                 thinking_level=thinking_level,
             )
         else:
-            b64_img = base64.b64encode(image_bytes).decode("utf-8")
+            content: List[Dict[str, Any]] = [{"type": "text", "text": user_content_prompt}]
+            for img in all_images:
+                b64_img = base64.b64encode(img).decode("utf-8")
+                content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
+                )
             messages = [
                 {"role": "system", "content": system_instruction},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_content_prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                    ],
-                },
+                {"role": "user", "content": content},
             ]
             return await self._call_openai_compatible(
                 api_base=api_base,
@@ -1361,14 +1486,18 @@ This block is internal metadata for later turns and is NEVER shown to the group,
         talkativeness: int,
         image_bytes: bytes,
         caption: str,
+        image_id: Optional[str] = None,
+        photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], str, Optional[Dict[str, Any]]]:
         """Dispatches photo to Large Multimodal Model to generate a reply, reaction, image spec, visual description, and schedule spec."""
         use_large = self.state.is_image_interpretation_large_model()
         raw_response = ""
-        # Tracks the model/prompt/image that produced the latest response (for the web tool follow-up round)
+        # Tracks the model/prompt/images that produced the latest response (for the follow-up round)
         active_model: Optional[Tuple[str, str, str, str]] = None
         active_prompt = ""
-        active_img_bytes = image_bytes
+        active_images = [image_bytes]
+        original_label = f"message ID {image_id}" if image_id else "current-turn image"
+        active_labels = [original_label]
 
         if not use_large:
             # Setting disabled: try interpreting with the primary (small) model first
@@ -1401,7 +1530,8 @@ This block is internal metadata for later turns and is NEVER shown to the group,
                     raw_response = trimmed
                     active_model = (small_name, small_key, small_base, small_thinking)
                     active_prompt = small_prompt
-                    active_img_bytes = small_image_bytes
+                    active_images = [small_image_bytes]
+                    active_labels = [original_label]
                     logger.info("Small model successfully interpreted image.")
             except Exception as e:
                 logger.warning("Small model image interpretation failed (%s). Falling back to large model...", e)
@@ -1428,28 +1558,35 @@ This block is internal metadata for later turns and is NEVER shown to the group,
             raw_response = resp_text.strip()
             active_model = (large_name, large_key, large_base, large_thinking)
             active_prompt = large_prompt
-            active_img_bytes = image_bytes
+            active_images = [image_bytes]
+            active_labels = [original_label]
 
-        # Web tool round: execute <WEB_SEARCH:...> / <FETCH_URL:...> tags if the model requested tools
+        # Tool round: execute <WEB_SEARCH:...>, <FETCH_URL:...>, and <FETCH_IMAGE:...> requests
         _, tool_queries, tool_urls = self._extract_web_tools(raw_response)
-        if active_model and (tool_queries or tool_urls):
-            tool_results = await self._run_web_tools(tool_queries, tool_urls)
-            followup_prompt = (
-                f"{active_prompt}\n\n[Web Tool Results]\n{tool_results}\n\n"
-                "[Instruction]\nThe tool results above answer your tool request. "
-                "Now write your normal in-character reply to the group incorporating them. "
-                "Do NOT output any further <WEB_SEARCH:...> or <FETCH_URL:...> tags in this turn."
+        _, requested_ids = self._extract_image_requests(raw_response)
+        if active_model and (tool_queries or tool_urls or requested_ids):
+            tool_results = (
+                await self._run_web_tools(tool_queries, tool_urls)
+                if (tool_queries or tool_urls)
+                else ""
             )
+            resolved_images, missing_ids = self._resolve_requested_images(requested_ids, photo_resolver)
+            followup_prompt = self._build_tool_followup_prompt(
+                active_prompt, tool_results, resolved_images, missing_ids, active_labels, requested_ids
+            )
+            followup_images = active_images + [img for _, img in resolved_images]
             raw_response, _, _ = await self._call_vision_model(
                 model_name=active_model[0],
                 api_key=active_model[1],
                 api_base=active_model[2],
                 thinking_level=active_model[3],
-                image_bytes=active_img_bytes,
+                image_bytes=followup_images[0],
+                extra_image_bytes=followup_images[1:] or None,
                 system_prompt=system_prompt,
                 user_content_prompt=followup_prompt,
             )
-            raw_response = _WEB_TOOL_TAG_RE.sub("", raw_response).strip()
+            raw_response = _WEB_TOOL_TAG_RE.sub("", raw_response)
+            raw_response = _IMAGE_FETCH_TAG_RE.sub("", raw_response).strip()
 
         raw_trimmed = raw_response.strip()
         cleaned_text, image_description = self._extract_image_description(raw_trimmed)

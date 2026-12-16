@@ -146,9 +146,6 @@ def split_into_html_pre_chunks(raw_text: str, header: str = "", max_escaped_len:
 # Consecutive-duplicate protection: the bot must never post the same message twice in a row.
 REPEAT_SIMILARITY_THRESHOLD = 0.9
 REPEAT_FUZZY_MIN_CHARS = 8
-IMAGE_REFERENCE_KEYWORDS = (
-    "kép", "kep", "fotó", "foto", "photo", "image", "picture", "rajz", "ábra", "abra",
-)
 # Number of replied-to photos kept so a reply can edit an image older than the chat history window.
 REPLY_PHOTO_CACHE_SIZE = 8
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
@@ -1591,6 +1588,10 @@ class BotHandlers:
                 return item
         return self._cached_photo_entry(target)
 
+    def _resolve_photo_bytes_by_id(self, message_id: str) -> Optional[bytes]:
+        """Resolves stored or reply-cached photo bytes for an LLM <FETCH_IMAGE:id> request."""
+        return self._photo_bytes(self._find_photo_by_id(message_id))
+
     def _find_photo_in_reply_chain(self, message_id: Any) -> Optional[Dict[str, Any]]:
         """Walks up to three reply hops to find the photo a reply chain points at."""
         history = self.state.get_chat_history()
@@ -1617,57 +1618,6 @@ class BotHandlers:
         except (TypeError, ValueError):
             return None
 
-    def _select_uninterpreted_photo(self, trigger_entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """Attaches an un-described photo from the same recent message burst.
-
-        Covers a photo followed by a text instruction in a later message (including a debounce
-        batch) even when the text contains no image keyword. Only a single candidate is attached;
-        several un-described photos are ambiguous and are left to the text model.
-        """
-        if not trigger_entry:
-            return None
-        history = self.state.get_chat_history()
-        trigger_index = None
-        for idx, item in enumerate(history):
-            if item.get("id") == trigger_entry.get("id"):
-                trigger_index = idx
-                break
-        if trigger_index is None:
-            return None
-        candidates = [
-            item for item in history[max(0, trigger_index - 3):trigger_index]
-            if item.get("media_type") == "photo"
-            and item.get("media_b64")
-            and "[Photo: " not in (item.get("text") or "")
-        ]
-        return candidates[-1] if len(candidates) == 1 else None
-
-    def _select_reference_photo(self, trigger_entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """Picks a photo for a keyword-based reference only when that choice is unambiguous.
-
-        Replies and photo messages are resolved by the caller. A text-only reference gets the
-        newest photo when it is not described yet (likely just posted) or when it is the only
-        photo. With several described photos the text model resolves the exact message ID from
-        the transcript instead of the bot silently attaching the wrong image.
-        """
-        if not trigger_entry:
-            return None
-        text = (trigger_entry.get("text") or "").lower()
-        if not any(kw in text for kw in IMAGE_REFERENCE_KEYWORDS):
-            return None
-        photos = [
-            item for item in self.state.get_chat_history()
-            if item.get("media_type") == "photo" and item.get("media_b64")
-        ]
-        if not photos:
-            return None
-        newest = photos[-1]
-        if "[Photo: " not in (newest.get("text") or ""):
-            return newest
-        if len(photos) == 1:
-            return newest
-        return None
-
     def _resolve_image_source(
         self,
         source: str,
@@ -1679,7 +1629,7 @@ class BotHandlers:
 
         Returns (bytes, "") on success, (None, "") for a fresh generation, and
         (None, reason) when a modification cannot be fulfilled. An explicit numeric
-        Source ID always wins over the heuristic photo selected for the vision request.
+        Source ID always wins over the photo attached to a current-photo vision turn.
         """
         src = str(source or "").strip()
         src_key = src.lower()
@@ -1748,22 +1698,12 @@ class BotHandlers:
                     trigger_entry = item
                     break
 
-            # Check if this message or its context involves an image
+            # Only the uploaded photo of this turn is attached automatically. Earlier photos
+            # (including replied-to photos and generated images) are requested by the model
+            # via <FETCH_IMAGE:id> when it decides it needs to see them.
             photo_entry = None
-            reply_target_id = trigger_entry.get("reply_to_msg_id") if trigger_entry else None
-            # 1. The trigger message itself is a photo
             if trigger_entry and trigger_entry.get("media_type") == "photo" and trigger_entry.get("media_b64"):
                 photo_entry = trigger_entry
-            # 2. The trigger message replies to an earlier photo (possibly through a text reply)
-            elif reply_target_id:
-                photo_entry = self._find_photo_in_reply_chain(reply_target_id)
-            # 3./4. Heuristics only for non-replies: a reply is an explicit pointer, so guessing
-            # another photo would edit the wrong image (e.g. the bot's own newest generated image
-            # instead of the replied-to photo that fell out of the history window).
-            if not photo_entry and trigger_entry and not reply_target_id:
-                photo_entry = self._select_uninterpreted_photo(trigger_entry)
-                if not photo_entry:
-                    photo_entry = self._select_reference_photo(trigger_entry)
 
             reply_text: Optional[str] = None
             reaction: Optional[Tuple[str, Optional[int]]] = None
@@ -1792,6 +1732,8 @@ class BotHandlers:
                         talkativeness=talkativeness,
                         image_bytes=photo_bytes,
                         caption=user_caption,
+                        image_id=str(photo_entry.get("id")) if photo_entry.get("id") is not None else None,
+                        photo_resolver=self._resolve_photo_bytes_by_id,
                     )
                 # Standard conversational evaluation
                 recall_query = self._build_recall_query(trigger_entry)
@@ -1806,6 +1748,7 @@ class BotHandlers:
                     bot_username=bot_username,
                     is_direct_trigger=is_direct_trigger,
                     talkativeness=talkativeness,
+                    photo_resolver=self._resolve_photo_bytes_by_id,
                 )
                 return text, rxn, img, "", sched
 

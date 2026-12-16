@@ -300,6 +300,8 @@ def test_sanitize_reply_text_strips_leftover_protocol_markup():
     assert sanitize_reply_text("<NO_REPLY>\nSzia, mi van?") == "Szia, mi van?"
     assert sanitize_reply_text("<REACTION:🔥>\nSzia!") == "Szia!"
     assert sanitize_reply_text("<WEB_SEARCH:weather budapest>") == ""
+    assert sanitize_reply_text("<FETCH_IMAGE:68839>") == ""
+    assert sanitize_reply_text("Szia! <FETCH_IMAGE:68839, 68823>") == "Szia!"
     assert sanitize_reply_text("<GENERATE_IMAGE>\nPrompt: x\nCaption: y\n</GENERATE_IMAGE>") == ""
     assert sanitize_reply_text("Szia! <SCHEDULE:cancel:sched_1>") == "Szia!"
     # Drifted description tags must never reach the group as visible text either
@@ -638,6 +640,26 @@ def test_extract_web_tools():
     assert client._extract_web_tools("") == ("", [], [])
 
 
+def test_extract_image_requests():
+    p = Params()
+    s = StateManager("test.json")
+    client = LLMClient(p, s)
+
+    cleaned, ids = client._extract_image_requests(
+        "Nézzük meg! <FETCH_IMAGE:100> <fetch_image:200, 300> <FETCH_IMAGE:100>"
+    )
+    assert cleaned == "Nézzük meg!"
+    assert ids == ["100", "200", "300"]
+
+    cleaned2, ids2 = client._extract_image_requests(
+        "<FETCH_IMAGE:#1, 2> <FETCH_IMAGE:3> <FETCH_IMAGE:4> <FETCH_IMAGE:not-an-id>"
+    )
+    assert cleaned2 == ""
+    assert ids2 == ["1", "2", "3"]  # capped per turn, invalid tokens ignored
+
+    assert client._extract_image_requests("plain reply") == ("plain reply", [])
+
+
 @pytest.mark.asyncio
 async def test_evaluate_and_reply_runs_one_web_tool_round():
     p = Params()
@@ -729,6 +751,50 @@ async def test_evaluate_and_reply_strips_tool_tags_from_followup():
     # Exactly one tool round: the follow-up's own tool tags are stripped, never executed
     assert len(prompts) == 2
     assert text == "Itt a tartalom!"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_and_reply_fetches_multiple_requested_images():
+    import base64
+    p = Params()
+    p.model_name = "small-model"
+    p.model_api_base = "https://small.api.com"
+    p.model_api_key = "small-key"
+    s = StateManager("test.json")
+    client = LLMClient(p, s)
+    s.append_chat_message({
+        "id": 10,
+        "text": "[Photo: a red cat]",
+        "media_type": "photo",
+        "media_b64": base64.b64encode(b"red-photo").decode("utf-8"),
+    })
+    s.append_chat_message({
+        "id": 20,
+        "text": "[Photo: a blue dog]",
+        "media_type": "photo",
+        "media_b64": base64.b64encode(b"blue-photo").decode("utf-8"),
+    })
+
+    with patch.object(client, "_call_openai_compatible", AsyncMock(return_value=("<FETCH_IMAGE:10, 20, 999>", 10, 5))), \
+         patch.object(client, "_call_vision_model", AsyncMock(return_value=("Mindkettő ott van! <FETCH_IMAGE:10>", 50, 10))) as mock_vision:
+        text, reaction, img_spec, sched_spec = await client.evaluate_and_reply(
+            system_prompt="sys",
+            memory_context="mem",
+            transcript="hasonlítsd össze őket",
+            bot_username="pletykas_bot",
+            is_direct_trigger=True,
+        )
+
+    mock_vision.assert_awaited_once()
+    kwargs = mock_vision.call_args.kwargs
+    assert kwargs["image_bytes"] == b"red-photo"
+    assert kwargs["extra_image_bytes"] == [b"blue-photo"]
+    assert "requested message ID 10" in kwargs["user_content_prompt"]
+    assert "requested message ID 20" in kwargs["user_content_prompt"]
+    assert "Unavailable requested IDs (not found): 999" in kwargs["user_content_prompt"]
+    assert text == "Mindkettő ott van!"
+
+
 @pytest.mark.asyncio
 async def test_evaluate_and_reply_retries_with_large_model_and_chat_history_image():
     import base64
@@ -796,6 +862,45 @@ async def test_describe_and_reply_image_large_model_default():
         assert mock_vision.call_args.kwargs["model_name"] == "large-model"
         assert text == "Look at this dog!"
         assert desc == "A cute puppy"
+
+
+@pytest.mark.asyncio
+async def test_describe_and_reply_image_fetches_requested_previous_photo():
+    p = Params()
+    p.model_name = "small-model"
+    p.model_large_name = "large-model"
+    s = StateManager("test.json")
+    client = LLMClient(p, s)
+
+    calls = []
+
+    async def mock_vision_call(model_name, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return "<FETCH_IMAGE:200>", 10, 5
+        return "<IMAGE_DESCRIPTION>A cat next to a dog</IMAGE_DESCRIPTION>They match!", 50, 10
+
+    with patch.object(client, "_call_vision_model", AsyncMock(side_effect=mock_vision_call)):
+        text, reaction, img_spec, desc, sched_spec = await client.describe_and_reply_image(
+            system_prompt="sys",
+            memory_context="mem",
+            transcript="trans",
+            bot_username="pletykas_bot",
+            is_direct_trigger=True,
+            talkativeness=5,
+            image_bytes=b"current-photo",
+            caption="compare this with the previous one",
+            image_id="100",
+            photo_resolver=lambda image_id: b"requested-photo" if image_id == "200" else None,
+        )
+
+    assert len(calls) == 2
+    assert calls[1]["image_bytes"] == b"current-photo"
+    assert calls[1]["extra_image_bytes"] == [b"requested-photo"]
+    assert "message ID 100" in calls[1]["user_content_prompt"]
+    assert "requested message ID 200" in calls[1]["user_content_prompt"]
+    assert text == "They match!"
+    assert desc == "A cat next to a dog"
 
 @pytest.mark.asyncio
 async def test_describe_and_reply_image_small_model_when_disabled():
