@@ -737,8 +737,16 @@ class LLMClient:
         p_tokens = 0
         c_tokens = 0
         if hasattr(response, "usage_metadata") and response.usage_metadata:
-            p_tokens = response.usage_metadata.prompt_token_count or 0
-            c_tokens = response.usage_metadata.candidates_token_count or 0
+            usage = response.usage_metadata
+            p_tokens = usage.prompt_token_count or 0
+            c_tokens = usage.candidates_token_count or 0
+            cached_raw = getattr(usage, "cached_content_token_count", 0)
+            cached_tokens = cached_raw if isinstance(cached_raw, int) else 0
+            cache_pct = (100.0 * cached_tokens / p_tokens) if p_tokens else 0.0
+            self._log_debug_payload(
+                f"GENAI CACHE USAGE ({model_name})",
+                f"cached_content_token_count={cached_tokens} prompt_token_count={p_tokens} ({cache_pct:.1f}% cached)",
+            )
 
         return content, p_tokens, c_tokens
 
@@ -1481,7 +1489,7 @@ Timezone: {timezone_str}
             return await self._call_genai(
                 api_key=api_key,
                 model_name=model_name,
-                contents=[*parts, user_content_prompt],
+                contents=[user_content_prompt, *parts],
                 system_instruction=system_instruction,
                 thinking_level=thinking_level,
             )

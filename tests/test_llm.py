@@ -1309,6 +1309,7 @@ async def test_debug_mode_genai_response_with_content(capsys):
     mock_resp.model_dump_json.return_value = '{"candidates": [{"content": "raw"}]}'
     mock_resp.usage_metadata.prompt_token_count = 15
     mock_resp.usage_metadata.candidates_token_count = 8
+    mock_resp.usage_metadata.cached_content_token_count = 10
 
     mock_genai_client = AsyncMock()
     mock_genai_client.aio.models.generate_content = AsyncMock(return_value=mock_resp)
@@ -1320,6 +1321,35 @@ async def test_debug_mode_genai_response_with_content(capsys):
         assert "--- [DEBUG GENAI SDK RESPONSE (gemini-2.5-flash)] ---" in captured.out
         expected_section = '{"candidates": [{"content": "raw"}]}\nGenAI reply text!'
         assert expected_section in captured.out
+        assert "--- [DEBUG GENAI CACHE USAGE (gemini-2.5-flash)] ---" in captured.out
+        assert "cached_content_token_count=10 prompt_token_count=15 (66.7% cached)" in captured.out
+
+
+@pytest.mark.asyncio
+async def test_genai_vision_sends_stable_text_before_images():
+    from google.genai import types
+    p = Params()
+    s = StateManager("test.json")
+    client = LLMClient(p, s)
+
+    with patch.object(client, "_call_genai", AsyncMock(return_value=("ok", 10, 5))) as mock_call:
+        await client._call_vision_model(
+            model_name="gemini-2.5-flash",
+            api_key="api-key",
+            api_base="",
+            thinking_level="off",
+            image_bytes=b"img1",
+            system_prompt="system",
+            user_content_prompt="stable prompt prefix",
+            extra_image_bytes=[b"img2"],
+        )
+
+    contents = mock_call.call_args.kwargs["contents"]
+    assert contents[0] == "stable prompt prefix"
+    assert len(contents) == 3
+    assert all(isinstance(part, types.Part) for part in contents[1:])
+
+
 @pytest.mark.asyncio
 async def test_generate_image_passes_image_size():
     p = Params()
