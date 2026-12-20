@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -537,6 +538,37 @@ class BotHandlers:
         self.state.append_memory_message(entry)
         return True
 
+    GENERATION_CHAT_ACTION_REFRESH_SEC = 4.0
+
+    @asynccontextmanager
+    async def _keep_chat_action(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        action: str,
+    ):
+        """Sends a chat action immediately and refreshes it until the wrapped block exits."""
+        async def send_action() -> None:
+            try:
+                await context.bot.send_chat_action(chat_id=chat_id, action=action)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug("Failed to send chat action %s: %s", action, e)
+
+        async def refresh_loop() -> None:
+            while True:
+                await asyncio.sleep(self.GENERATION_CHAT_ACTION_REFRESH_SEC)
+                await send_action()
+
+        await send_action()
+        refresh_task = asyncio.create_task(refresh_loop())
+        try:
+            yield
+        finally:
+            refresh_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await refresh_task
 
     # --- Authorization & Routing Middleware ---
 
@@ -2117,11 +2149,6 @@ class BotHandlers:
         )
 
         try:
-            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-        except Exception:
-            pass
-
-        try:
             logger.info(
                 "Generating/modifying video with model '%s' (mode=%s, source=%s, duration=%s, "
                 "ratio=%s, refs=%d/%d/%d, prompt=%s)",
@@ -2135,16 +2162,17 @@ class BotHandlers:
                 len(ref_audios),
                 prompt[:60],
             )
-            gen_bytes = await self.llm.generate_video(
-                prompt=prompt,
-                duration=duration,
-                ratio=ratio,
-                mode=mode,
-                reference_images=ref_images or None,
-                reference_videos=ref_videos or None,
-                reference_audios=ref_audios or None,
-                safety_identifier=safety_identifier or None,
-            )
+            async with self._keep_chat_action(context, chat_id, ChatAction.UPLOAD_VIDEO):
+                gen_bytes = await self.llm.generate_video(
+                    prompt=prompt,
+                    duration=duration,
+                    ratio=ratio,
+                    mode=mode,
+                    reference_images=ref_images or None,
+                    reference_videos=ref_videos or None,
+                    reference_audios=ref_audios or None,
+                    safety_identifier=safety_identifier or None,
+                )
             try:
                 sent_video = await context.bot.send_video(
                     chat_id=chat_id,
@@ -2602,12 +2630,7 @@ class BotHandlers:
                         status_text=str(image_spec.get("status") or ""),
                         kind="image",
                     )
-                    # Suppress typing and send upload_photo action strictly while generating
-                    try:
-                        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
-                    except Exception:
-                        pass
-
+                    # Suppress typing and refresh upload_photo strictly while generating
                     try:
                         logger.info(
                             "Generating/modifying image with model '%s' (mode=%s, source=%s, prompt=%s)",
@@ -2616,7 +2639,8 @@ class BotHandlers:
                             source,
                             prompt[:60],
                         )
-                        gen_bytes = await self.llm.generate_image(prompt=prompt, base_image_bytes=base_image_bytes)
+                        async with self._keep_chat_action(context, chat_id, ChatAction.UPLOAD_PHOTO):
+                            gen_bytes = await self.llm.generate_image(prompt=prompt, base_image_bytes=base_image_bytes)
                         compressed_gen = compress_image(gen_bytes, max_dim=1280, quality=85)
                         gen_b64 = base64.b64encode(compressed_gen).decode("utf-8")
 

@@ -45,6 +45,35 @@ def test_setup():
         yield p, s, m, llm, handlers
 
 
+@pytest.mark.asyncio
+async def test_chat_action_refreshes_until_operation_finishes(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    calls = []
+    refreshed = asyncio.Event()
+
+    async def record_action(**kwargs):
+        calls.append(kwargs)
+        if len(calls) >= 3:
+            refreshed.set()
+
+    mock_bot.send_chat_action = AsyncMock(side_effect=record_action)
+    mock_context = MagicMock(bot=mock_bot)
+
+    with patch.object(BotHandlers, "GENERATION_CHAT_ACTION_REFRESH_SEC", 0):
+        async with handlers._keep_chat_action(mock_context, p.group_chat_id, ChatAction.UPLOAD_VIDEO):
+            await asyncio.wait_for(refreshed.wait(), timeout=1)
+
+    assert len(calls) >= 3
+    assert all(
+        call == {"chat_id": p.group_chat_id, "action": ChatAction.UPLOAD_VIDEO}
+        for call in calls
+    )
+    count_after_exit = len(calls)
+    await asyncio.sleep(0)
+    assert len(calls) == count_after_exit
+
+
 def test_authorization_checks(test_setup):
     p, s, m, llm, handlers = test_setup
     assert handlers._is_admin(999) is True
@@ -951,6 +980,10 @@ async def test_image_modify_via_text_model_source_id(test_setup):
         mock_gen.assert_awaited_once()
         assert mock_gen.call_args.kwargs["prompt"] == "Smiling RoboCop with hair"
         assert mock_gen.call_args.kwargs["base_image_bytes"] == fake_img_bytes
+
+        mock_bot.send_chat_action.assert_awaited_with(
+            chat_id=p.group_chat_id, action=ChatAction.UPLOAD_PHOTO
+        )
 
         # Verify send_photo was called with the generated photo and caption
         mock_bot.send_photo.assert_awaited_once()
