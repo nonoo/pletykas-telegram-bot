@@ -19,6 +19,13 @@ MODEL_IMAGE_API_BASE=""
 MODEL_IMAGE_SIZE="1K"
 MODEL_IMAGE_THINKING_LEVEL=""
 
+# Video Generation/Editing Model (OpenRouter Video API by default; ffmpeg needed for local refs)
+MODEL_VIDEO_NAME="meta/muse-video-2"
+MODEL_VIDEO_API_KEY="" # Empty falls back to MODEL_API_KEY (must be an OpenRouter key for the default API base)
+MODEL_VIDEO_API_BASE="https://openrouter.ai/api/v1"
+MODEL_VIDEO_DURATION="6" # Whole seconds, 4-30
+MODEL_VIDEO_RATIO="16:9" # 16:9, 9:16, 1:1, 4:3, 3:4, or 21:9
+
 # Deep Memory Embedding Model (OpenAI-compatible /embeddings).
 # Uncomment to override; when unset the primary model's key/base apply.
 # Google's OpenAI-compat layer works too, e.g.:

@@ -3,17 +3,30 @@ import base64
 import io
 import json
 import logging
+import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from google import genai
 from google.genai import types
 from PIL import Image
 
-from params import Params
+from params import (
+    DEFAULT_VIDEO_DURATION,
+    DEFAULT_VIDEO_RATIO,
+    VIDEO_MAX_DURATION,
+    VIDEO_MIN_DURATION,
+    Params,
+    coerce_video_duration,
+    coerce_video_ratio,
+)
 from state import StateManager
 from webtools import (
     WEB_MAX_FETCHES_PER_TURN,
@@ -33,6 +46,27 @@ OPENROUTER_APP_TITLE = "Pletykas"
 _WEB_TOOL_TAG_RE = re.compile(r"<(?:WEB_SEARCH|FETCH_URL):\s*[^>]*>", re.IGNORECASE)
 _IMAGE_FETCH_TAG_RE = re.compile(r"<FETCH_IMAGE:\s*[^>]*>", re.IGNORECASE)
 IMAGE_FETCH_MAX_PER_TURN = 3
+
+_VIDEO_GENERATE_TAG_RE = re.compile(r"<GENERATE_VIDEO\s*>([\s\S]*?)(?:</GENERATE_VIDEO\s*>|\Z)", re.IGNORECASE)
+_VIDEO_ANNOTATION_RE = re.compile(
+    r"[\[(]\s*generated video\s*[:：\-–—]?\s*([^\])\n]+?)\s*[\])]",
+    re.IGNORECASE,
+)
+VIDEO_RESOLUTION = "720p"
+VIDEO_POLL_INTERVAL_SEC = 10
+VIDEO_POLL_TIMEOUT_SEC = 900
+VIDEO_MAX_REFERENCE_IMAGES = 20
+VIDEO_MAX_REFERENCE_VIDEOS = 5
+VIDEO_MAX_REFERENCE_AUDIOS = 5
+VIDEO_OUTPUT_SIZES = {
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+    "4:3": (960, 720),
+    "3:4": (720, 960),
+    "1:1": (720, 720),
+    "21:9": (1680, 720),
+}
+FFMPEG_TIMEOUT_SEC = 90
 
 # Decision tokens the model may emit next to other protocol blocks (e.g. <NO_REPLY> + <IMAGE_DESCRIPTION>).
 _DECISION_TAG_RE = re.compile(r"<NO_REPLY(?::\s*[^>]*?)?>", re.IGNORECASE)
@@ -87,6 +121,8 @@ _TOOL_CALL_TOKEN_RE = re.compile(
 # <POLL> and <FORGET> are excluded on purpose - their blocks are extracted later, in the dispatch pipeline.
 _LEFTOVER_BLOCK_RE = re.compile(
     r"<GENERATE_IMAGE\s*>[\s\S]*?(?:</GENERATE_IMAGE\s*>|\Z)"
+    r"|<GENERATE_VIDEO\s*>[\s\S]*?(?:</GENERATE_VIDEO\s*>|\Z)"
+    r"|</?GENERATE_VIDEO[^>]*>"
     r"|<REACTION:\s*[^:>]+(?::\d+)?\s*>"
     r"|<SCHEDULE:[^>]*>"
     r"|</SCHEDULE(?::[^>]*)?>",
@@ -123,8 +159,9 @@ def sanitize_reply_text(text: str) -> str:
     cleaned = _TOOL_CALL_BLOCK_RE.sub("", cleaned)
     cleaned = _TOOL_CALL_TOKEN_RE.sub("", cleaned)
     cleaned = _LEFTOVER_BLOCK_RE.sub("", cleaned)
+    cleaned = _VIDEO_ANNOTATION_RE.sub("", cleaned)
     cleaned = _IMAGE_ANNOTATION_RE.sub("", cleaned)
-    cleaned = re.sub(r"\[(?:Photo|Poll|Voice message)[^\]]*\]", "", cleaned)
+    cleaned = re.sub(r"\[(?:Photo|Poll|Voice message|Video)[^\]]*\]", "", cleaned)
     cleaned, _ = strip_decision_tags(cleaned)
     return cleaned.strip()
 
@@ -138,6 +175,124 @@ _IMAGE_SAFETY_BLOCK_RE = re.compile(
 
 class ImageSafetyBlockedError(RuntimeError):
     """Raised when the image provider refuses a generation/edition for content-policy reasons."""
+
+
+class VideoGenerationError(RuntimeError):
+    """Raised when video submission, polling, or download fails."""
+
+
+class VideoSafetyBlockedError(VideoGenerationError):
+    """Raised when the video provider refuses a generation/edition for content-policy reasons."""
+
+
+_VIDEO_SAFETY_BLOCK_RE = re.compile(
+    r"content_policy_violation|content policy|content moderation|safety violations|"
+    r"prohibited use policy|blocked by content",
+    re.IGNORECASE,
+)
+
+
+async def _run_ffmpeg_command(cmd: List[str], timeout: int = FFMPEG_TIMEOUT_SEC) -> Tuple[int, bytes, bytes]:
+    """Runs an ffmpeg/ffprobe command without blocking the event loop."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as e:
+        raise VideoGenerationError(f"{cmd[0]} is not installed") from e
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise VideoGenerationError(f"{cmd[0]} timed out after {timeout}s")
+    return proc.returncode if proc.returncode is not None else 1, out, err
+
+
+async def _probe_media_duration(path: str) -> Optional[float]:
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        rc, out, _ = await _run_ffmpeg_command(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=nw=1:nk=1", path,
+            ],
+            timeout=30,
+        )
+    except VideoGenerationError:
+        return None
+    if rc != 0:
+        return None
+    try:
+        duration = float(out.decode("utf-8", errors="replace").strip())
+    except ValueError:
+        return None
+    return duration if duration > 0 else None
+
+
+async def normalize_video_for_meta(video_bytes: bytes, ratio: str) -> bytes:
+    """Converts a local video reference to Muse Video 2 input constraints.
+
+    Output is MP4 (H.264, no audio) at 24 fps, sized for the requested aspect ratio,
+    with rotation applied to pixels and duration clamped to 4..30 seconds.
+    """
+    if not shutil.which("ffmpeg"):
+        raise VideoGenerationError("ffmpeg is required to prepare reference videos")
+    width, height = VIDEO_OUTPUT_SIZES.get(ratio, VIDEO_OUTPUT_SIZES[DEFAULT_VIDEO_RATIO])
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "input.bin")
+        out_path = os.path.join(td, "output.mp4")
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+        duration = await _probe_media_duration(in_path)
+        loop_args: List[str] = []
+        if duration is not None and duration < VIDEO_MIN_DURATION:
+            loop_args = ["-stream_loop", "-1"]
+            target_duration = VIDEO_MIN_DURATION
+        elif duration is not None:
+            target_duration = min(duration, VIDEO_MAX_DURATION)
+        else:
+            target_duration = VIDEO_MAX_DURATION
+        vf = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            *loop_args, "-i", in_path, "-t", f"{target_duration:.3f}",
+            "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+            "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", out_path,
+        ]
+        rc, _, err = await _run_ffmpeg_command(cmd)
+        if rc != 0 or not os.path.exists(out_path):
+            preview = err.decode("utf-8", errors="replace")[-300:]
+            raise VideoGenerationError(f"failed to prepare reference video: {preview}")
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
+async def normalize_audio_for_meta(audio_bytes: bytes) -> bytes:
+    """Converts a local audio reference (e.g. Telegram voice) to an MP3 data payload."""
+    if not shutil.which("ffmpeg"):
+        raise VideoGenerationError("ffmpeg is required to prepare reference audio")
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "input.bin")
+        out_path = os.path.join(td, "output.mp3")
+        with open(in_path, "wb") as f:
+            f.write(audio_bytes)
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", in_path, "-vn", "-c:a", "libmp3lame", "-b:a", "128k", out_path,
+        ]
+        rc, _, err = await _run_ffmpeg_command(cmd)
+        if rc != 0 or not os.path.exists(out_path):
+            preview = err.decode("utf-8", errors="replace")[-300:]
+            raise VideoGenerationError(f"failed to prepare reference audio: {preview}")
+        with open(out_path, "rb") as f:
+            return f.read()
 
 
 # Per-request timeouts that override the shared 120s session default.
@@ -774,24 +929,29 @@ class LLMClient:
             block = match.group(1)
             prompt = ""
             caption = ""
+            status = ""
             source = "new"
             mode = "generate"
 
             for line in block.splitlines():
                 line = line.strip()
-                if line.lower().startswith("prompt:"):
-                    prompt = line[7:].strip()
-                elif line.lower().startswith("caption:"):
-                    caption = line[8:].strip()
-                elif line.lower().startswith("source:"):
-                    source = line[7:].strip()
-                elif line.lower().startswith("mode:"):
-                    mode = line[5:].strip().lower()
+                lower = line.lower()
+                if lower.startswith("prompt:"):
+                    prompt = line.split(":", 1)[1].strip()
+                elif lower.startswith("caption:"):
+                    caption = line.split(":", 1)[1].strip()
+                elif lower.startswith("status:"):
+                    status = line.split(":", 1)[1].strip()
+                elif lower.startswith("source:"):
+                    source = line.split(":", 1)[1].strip()
+                elif lower.startswith("mode:"):
+                    mode = line.split(":", 1)[1].strip().lower()
 
             if prompt:
                 spec = {
                     "prompt": prompt,
                     "caption": caption,
+                    "status": status,
                     "source": source,
                     "mode": mode,
                 }
@@ -801,6 +961,131 @@ class LLMClient:
         if spec is None:
             spec = annotation_spec
         return text.strip(), spec
+
+    @staticmethod
+    def _split_reference_tokens(value: str) -> List[str]:
+        tokens: List[str] = []
+        for raw in re.split(r"[\s,;]+", value or ""):
+            token = raw.strip()
+            if token and token.lower() not in ("none", "null", "n/a", "-"):
+                if token not in tokens:
+                    tokens.append(token)
+        return tokens
+
+    def _video_defaults(self) -> Tuple[int, str]:
+        default_duration = coerce_video_duration(
+            getattr(self.params, "model_video_duration", DEFAULT_VIDEO_DURATION)
+        )
+        default_ratio = coerce_video_ratio(
+            getattr(self.params, "model_video_ratio", DEFAULT_VIDEO_RATIO)
+        )
+        return default_duration, default_ratio
+
+    def _extract_generate_video(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Extracts <GENERATE_VIDEO>...</GENERATE_VIDEO> and strips it from text.
+
+        Falls back to the "[Generated Video: <prompt>] <caption>" transcript annotation dialect,
+        mirroring image generation handling.
+        """
+        match = _VIDEO_GENERATE_TAG_RE.search(text)
+        spec: Optional[Dict[str, Any]] = None
+        if match:
+            block = match.group(1)
+            prompt = ""
+            caption = ""
+            status = ""
+            source = "new"
+            mode = "generate"
+            duration_raw = ""
+            ratio_raw = ""
+            reference_images: List[str] = []
+            reference_videos: List[str] = []
+            reference_audios: List[str] = []
+
+            for line in block.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                lower = line.lower()
+                if lower.startswith("prompt:"):
+                    prompt = line.split(":", 1)[1].strip()
+                elif lower.startswith("caption:"):
+                    caption = line.split(":", 1)[1].strip()
+                elif lower.startswith("status:"):
+                    status = line.split(":", 1)[1].strip()
+                elif lower.startswith("source:"):
+                    source = line[7:].strip()
+                elif lower.startswith("mode:"):
+                    mode = line[5:].strip().lower()
+                elif lower.startswith(("duration:", "video duration:")):
+                    duration_raw = line.split(":", 1)[1].strip()
+                elif lower.startswith(("ratio:", "aspect ratio:", "aspect_ratio:")):
+                    ratio_raw = line.split(":", 1)[1].strip()
+                elif lower.startswith((
+                    "reference images:", "reference image:", "reference_images:", "reference_image:"
+                )):
+                    reference_images = self._split_reference_tokens(line.split(":", 1)[1])
+                elif lower.startswith((
+                    "reference videos:", "reference video:", "reference_videos:", "reference_video:"
+                )):
+                    reference_videos = self._split_reference_tokens(line.split(":", 1)[1])
+                elif lower.startswith((
+                    "reference audios:", "reference audio:", "reference_audios:", "reference_audio:"
+                )):
+                    reference_audios = self._split_reference_tokens(line.split(":", 1)[1])
+
+            default_duration, default_ratio = self._video_defaults()
+            duration = (
+                coerce_video_duration(duration_raw, default_duration, clamp=True)
+                if duration_raw
+                else default_duration
+            )
+            ratio = coerce_video_ratio(ratio_raw, default_ratio) if ratio_raw else default_ratio
+            if prompt:
+                spec = {
+                    "type": "video",
+                    "prompt": prompt,
+                    "caption": caption,
+                    "status": status,
+                    "source": source or "new",
+                    "mode": mode or "generate",
+                    "duration": duration,
+                    "ratio": ratio,
+                    "reference_images": reference_images,
+                    "reference_videos": reference_videos,
+                    "reference_audios": reference_audios,
+                }
+            text = _VIDEO_GENERATE_TAG_RE.sub("", text)
+
+        text, annotation_spec = self._extract_video_annotation(text)
+        if spec is None:
+            spec = annotation_spec
+        return text.strip(), spec
+
+    def _extract_video_annotation(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Reads a "[Generated Video: <prompt>] <caption>" note as a video request."""
+        match = _VIDEO_ANNOTATION_RE.search(text)
+        if not match:
+            return text, None
+        prompt = match.group(1).strip()
+        caption = (text[:match.start()] + " " + text[match.end():]).strip()
+        if not prompt:
+            return caption, None
+        caption, _ = self._extract_reaction(caption)
+        caption, _ = strip_decision_tags(caption)
+        default_duration, default_ratio = self._video_defaults()
+        return "", {
+            "type": "video",
+            "prompt": prompt,
+            "caption": caption,
+            "source": "new",
+            "mode": "generate",
+            "duration": default_duration,
+            "ratio": default_ratio,
+            "reference_images": [],
+            "reference_videos": [],
+            "reference_audios": [],
+        }
 
     def _extract_image_annotation(self, text: str) -> Tuple[str, Optional[Dict[str, str]]]:
         """Reads a "[Generated Image: <prompt>] <caption>" annotation as an image request.
@@ -1012,13 +1297,15 @@ class LLMClient:
                 lines.append(
                     "Use the attached requested image(s) to answer and decide your action. "
                     "When editing one of them with <GENERATE_IMAGE>, set Source to its message ID; "
-                    "for a fresh/regenerated image use Mode: generate and Source: new."
+                    "for a fresh/regenerated image use Mode: generate and Source: new. "
+                    "For a video using it as reference, emit <GENERATE_VIDEO> with "
+                    "Reference Images set to its message ID (or reply)."
                 )
             sections.append("\n".join(lines))
         sections.append(
             "[Instruction]\nThe tool/image results above answer your request. "
             "Now write your normal in-character reply to the group incorporating them "
-            "(or emit your <GENERATE_IMAGE> action). "
+            "(or emit your <GENERATE_IMAGE> or <GENERATE_VIDEO> action). "
             "Do NOT output any further <WEB_SEARCH:...>, <FETCH_URL:...>, or <FETCH_IMAGE:...> tags in this turn."
         )
         return "\n\n".join(sections)
@@ -1078,21 +1365,52 @@ class LLMClient:
 
     def _build_static_instructions(self) -> str:
         image_capability = """[Image Generation & Modification Capability]
-If a user asks you to generate a new image, or asks you to change an existing image (in natural language — they do NOT need to say "edit"; e.g. "make it black and white", "remove the person on the left", "szerkeszd..."):
+If a user asks you to generate a new image, or asks you to change an existing image (NOT a video; in natural language — they do NOT need to say "edit"; e.g. "make it black and white", "remove the person on the left", "szerkeszd..."):
 Output a special image block:
 <GENERATE_IMAGE>
 Prompt: <detailed English visual prompt describing the desired image or modifications>
 Caption: <your in-character message or response in the chat language to accompany the image>
+Status: <short in-character progress message in the chat language telling the chat you started working on the image; different from Caption>
 Source: <message ID of the image the user asks to edit, 'reply' if the trigger message replies to that photo, or 'new' for a fresh image>
 Mode: <'modify' only when changing an existing image, or 'generate' when creating a new or regenerated image>
 </GENERATE_IMAGE>
 Rules:
+- Always include a short Status line: it is sent to Telegram immediately before generation begins so users see that work has started. Keep it in character, in the chat language, and distinct from the final Caption.
 - Use Mode: modify and set Source to the referenced image's message ID (or 'reply' when the trigger is a reply to that photo) ONLY when the user asks to edit/change that existing image. Keep the existing image as the base and describe only the changes in Prompt.
 - Use Mode: generate with Source: new for a completely new image, and whenever the user asks to regenerate/redo/start over, rewrite your prompt, or make a fresh/different image (even if earlier images exist in the transcript). Do NOT set Source to a previous image merely because one exists.
 - A previous bot-generated image is an edit source only when the user explicitly asks to modify that image; a request to rewrite the prompt and generate again is a fresh generation (Mode: generate, Source: new), not an edit.
+- IMPORTANT: NEVER use <GENERATE_IMAGE> to edit, modify, or animate a video. If the user replies to a Telegram video/video note or a '[Generated Video: ...]' transcript entry, or references a video message ID, use <GENERATE_VIDEO> with Mode: modify instead.
 - If you need to see an earlier image before writing the prompt or deciding, request it with <FETCH_IMAGE:message_id> first. You do not need to fetch an image just to set Source to its message ID.
 - When several images exist and the user asks to edit one, use the message ID from the transcript that matches the user's reference; do not blindly use the newest or most recent one.
-CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Prompt:', 'Caption:', 'Source:', 'Mode:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
+CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Prompt:', 'Caption:', 'Status:', 'Source:', 'Mode:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
+        video_capability = """[Video Generation & Editing Capability]
+If a user asks you to generate a new video or to change/edit an existing video (in natural language — they do NOT need to say "edit"; e.g. "make this video anime", "animate this photo", "add an explosion", "csinálj videót..."):
+Output a special video block:
+<GENERATE_VIDEO>
+Prompt: <detailed English video prompt or edit instruction; refer to reference assets as @Image1, @Video1, @Audio1 in listed order>
+Caption: <your in-character message or response in the chat language to accompany the video>
+Status: <short in-character progress message in the chat language telling the chat you started working on the video; different from Caption>
+Source: <message ID of the video or image the user asks to edit, 'reply' if the trigger message replies to that media, or 'new' for a fresh video>
+Mode: <'modify' ONLY when editing an existing video, or 'generate' when creating a new or regenerated video (including animating a still photo)>
+Duration: <ONLY include this line if the user explicitly requested a non-default duration; whole seconds from 4 to 30; otherwise OMIT this line>
+Ratio: <ONLY include this line if the user explicitly requested a non-default aspect ratio: 16:9, 9:16, 1:1, 4:3, 3:4, or 21:9; otherwise OMIT this line>
+Reference Images: <optional comma-separated message IDs or 'reply' for photos/images to use as references>
+Reference Videos: <optional comma-separated message IDs or 'reply' for videos to use as references>
+Reference Audios: <optional comma-separated message IDs or 'reply' for audio/voice clips to use as references>
+</GENERATE_VIDEO>
+Rules:
+- Always include a short Status line: it is sent to Telegram immediately before generation begins so users see that work has started. Keep it in character, in the chat language, and distinct from the final Caption.
+- Use Mode: modify and set Source to the referenced video's message ID (or 'reply' when the trigger replies to that video, or the trigger itself is that video) ONLY when the user asks to edit/change that existing video. Describe only the changes in Prompt and refer to the source video as @Video1.
+- Use Mode: generate with Source: new for a completely new video, including animating/using an existing image as a reference; put the image in Reference Images (use 'reply' when the trigger is a photo or replies to that photo, or its message ID if the user refers to an earlier photo). Do not set Source to a photo for any video request.
+- Turning a still photo/image into a video (e.g. "animate this photo", "make a video from this image", "csinálj a képből videót") is ALWAYS a new generation: Mode: generate, Source: new, photo listed in Reference Images. NEVER use Mode: modify with a photo as Source; Mode: modify requires an existing video in Source or Reference Videos.
+- Use Reference Videos / Reference Audios when the user refers to or replies to existing video/audio/voice messages. You may list multiple message IDs separated by commas. Reference Images are numbered @Image1, @Image2...; Reference Videos @Video1, @Video2...; Reference Audios @Audio1, @Audio2... in the order listed.
+- Include Reference Images / Reference Videos / Reference Audios ONLY when the user explicitly asks to use that media or the current trigger/reply is that media. Do NOT add unrelated image/video/audio IDs from earlier turns as references, and never carry over references from a previous request.
+- IMPORTANT: Duration and Ratio MUST BE OMITTED completely unless the user explicitly asks for that parameter. The bot automatically uses the configured defaults (6 seconds, 16:9) when omitted. NEVER invent, guess, or choose a duration or aspect ratio yourself. Valid durations are whole seconds 4-30; valid ratios are 16:9, 9:16, 1:1, 4:3, 3:4, 21:9. If the user asks for under 4 seconds, set Duration: 4; if above 30, set Duration: 30. When clamping, make the Caption reflect the actual duration used.
+- To edit or use an earlier video/image/audio that is referenced only by description, use its message ID from the transcript markers. Do not fabricate an ID. If the user directly replies to media, 'reply' is preferred. When the trigger replies to a video/image/audio and the user says 'this', 'it', 'belőle', 'ebből', 'rajta' or similar without naming a different ID: in Mode: modify use Source: reply for that replied-to media (never reuse an older Source); in Mode: generate put the replied-to media in Reference Images/Videos/Audios (with Source: new) and refer to it by its @Image/@Video/@Audio tag. Never list the same media in both Source and Reference Videos/Images/Audios.
+- When the user replies to a video and asks for a new video based on it (e.g. 'generalj egy uj videot ez alapjan', 'make a new video based on this'), use Mode: generate, Source: new, and put the replied-to video in Reference Videos (use 'reply' or its message ID) as @Video1. Do NOT omit the replied-to video reference.
+- IMPORTANT: Editing, modifying, or animating a video (including replying to a Telegram video/video note or a '[Generated Video: ...]' entry) MUST use <GENERATE_VIDEO> with Mode: modify — NEVER <GENERATE_IMAGE>.
+- Do not use <GENERATE_IMAGE> for videos or <GENERATE_VIDEO> for still images.
+CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Prompt:', 'Caption:', 'Status:', 'Source:', 'Mode:', 'Duration:', 'Ratio:', 'Reference Images:', 'Reference Videos:', 'Reference Audios:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
         image_fetch_section = """[Image Fetching Capability]
 If you need to see one or more earlier photos/images from the conversation (to understand what the user refers to, compare images, or write an accurate edit prompt), request them from the bot by outputting only the tag(s) in this turn:
 <FETCH_IMAGE:message_id>
@@ -1172,18 +1490,20 @@ Rules: output tool tags WITHOUT any other text in that turn; the tool results wi
 CRITICAL PROTOCOL RULE: You MUST always keep the exact tag names '<WEB_SEARCH:...>' and '<FETCH_URL:...>' verbatim. NEVER translate them."""
 
         output_rules = """[Output Rules]
-- You MUST select EXACTLY ONE primary action per turn: Output '<NO_REPLY>', OR output a single '<REACTION:emoji>', OR write a short text reply. DO NOT combine a text reply and an emoji reaction in the same response.
+- You MUST select EXACTLY ONE primary action per turn: Output '<NO_REPLY>', OR output a single '<REACTION:emoji>', OR write a short text reply, OR emit a single '<GENERATE_IMAGE>' or '<GENERATE_VIDEO>' action. DO NOT combine a text reply and an emoji reaction in the same response.
 - When scheduling or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
 - When clearing or updating memory via `<FORGET>`, you MUST provide an in-character text confirmation in addition to the `<FORGET>` block.
 - When creating a poll via `<POLL>`, you may include an introductory in-character text message in addition to the `<POLL>` block.
-- PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <FETCH_IMAGE:...>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Source:', 'Mode:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.
-- TRANSCRIPT ANNOTATION RULE: bracketed notes in the transcript such as '[Photo] …', '[Photo: …] …', '[Generated Image: …] …', '[Poll: …] …' or '[Voice message …] …' are system annotations describing media that was ALREADY sent. They are NOT a message format: NEVER write them in your reply. To send an image you MUST use the <GENERATE_IMAGE> block described above.
+- PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <GENERATE_VIDEO>, <FETCH_IMAGE:...>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Status:', 'Source:', 'Mode:', 'Duration:', 'Ratio:', 'Reference Images:', 'Reference Videos:', 'Reference Audios:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.
+- TRANSCRIPT ANNOTATION RULE: bracketed notes in the transcript such as '[Photo] …', '[Photo: …] …', '[Generated Image: …] …', '[Generated Video: …] …', '[Video …] …', '[Poll: …] …' or '[Voice message …] …' are system annotations describing media that was ALREADY sent. They are NOT a message format: NEVER write them in your reply. To send an image you MUST use the <GENERATE_IMAGE> block described above; to send a video you MUST use the <GENERATE_VIDEO> block described above.
 - STRICT REACTION RULE: Do NOT use <REACTION:emoji> as a passive default. When talkativeness is low, '<NO_REPLY>' MUST be heavily preferred over reacting in 95% of cases. Only react if a message genuinely warrants a strong reaction.
 - To react with an emoji, include `<REACTION:emoji>` (e.g. `<REACTION:🔥>` or `<REACTION:🤣:1042>`). You MUST only use standard Telegram reaction emojis: 👍, 👎, ❤, 🔥, 🥰, 👏, 😁, 🤔, 🤯, 😱, 🤬, 😢, 🎉, 🤩, 🤮, 💩, 🙏, 👌, 🕊, 🤡, 🥱, 🥴, 😍, 🐳, 💯, 🤣, ⚡, 🏆, 💔, 🤨, 😐, 🍓, 🍾, 💋, 😈, 😴, 😭, 🤓, 👻, 👀, 🎃, 🙈, 😇, 😨, 🤝, 🤗, 🫡, 🤪, 🗿, 🆒, 💘, 🦄, 😘, 😎, 👾, 🤷, 😡. Note: Telegram does not support smirks (😏), winks (😉), or laughs (😂, 😄) as reactions; for cheeky/smug/flirty reactions use 😈, 😎, 💅, or 😘 instead.
 - If you do not want to intervene or say anything at all, output EXACTLY '<NO_REPLY>'.
 - Never explain your decision or output meta-commentary. Speak strictly in character."""
 
         return f"""{image_capability}
+
+{video_capability}
 
 {image_fetch_section}
 
@@ -1244,7 +1564,7 @@ Timezone: {timezone_str}
         return f"""{static_instructions}
 
 [Attached Image]
-The attached image is the photo uploaded in this turn. Provide its <IMAGE_DESCRIPTION> as required below. If the user asks to change/edit this attached image, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID). If the user instead asks for a new/regenerated image, to rewrite the prompt, or to start over, emit Mode: generate and Source: new — do not use the attached image as an edit source. To see other earlier photos, request them with <FETCH_IMAGE:message_id>.
+The attached image is the photo uploaded in this turn. Provide its <IMAGE_DESCRIPTION> as required below. If the user asks to change/edit this attached image, emit a <GENERATE_IMAGE> block with Mode: modify and Source: reply (or its transcript message ID). If the user instead asks for a new/regenerated image, to rewrite the prompt, or to start over, emit Mode: generate and Source: new — do not use the attached image as an edit source. If the user asks to animate or turn this photo into a video, emit a <GENERATE_VIDEO> block with Mode: generate, Source: new, and Reference Images: reply (or its transcript message ID). To see other earlier photos, request them with <FETCH_IMAGE:message_id>.
 
 [Special Image Requirement]
 In addition to your response and/or emoji reaction, you MUST include exactly ONE detailed, objective visual description of this photo, written in English, enclosed in:
@@ -1282,8 +1602,8 @@ Timezone: {timezone_str}
         talkativeness: int = 5,
         image_bytes: Optional[bytes] = None,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
-    ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], Optional[Dict[str, Any]]]:
-        """Evaluates conversation and produces in-character text, emoji reaction, and/or image generation spec."""
+    ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Evaluates conversation and produces in-character text, emoji reaction, and/or image/video generation spec."""
         static_instructions = self._build_static_instructions()
         trigger_instruction = self._build_trigger_instruction(is_direct_trigger, talkativeness)
         primary_prompt = self._build_user_content_prompt(
@@ -1376,6 +1696,8 @@ Timezone: {timezone_str}
 
         cleaned_text, schedule_spec = self._extract_schedule(raw_trimmed)
         cleaned_text, image_spec = self._extract_generate_image(cleaned_text)
+        cleaned_text, video_spec = self._extract_generate_video(cleaned_text)
+        media_spec = video_spec or image_spec
         cleaned_text, reaction = self._extract_reaction(cleaned_text)
         # Strip a stray "<NO_REPLY>" token left over next to other content (e.g. appended to a real reply).
         cleaned_text, saw_no_reply = strip_decision_tags(cleaned_text)
@@ -1393,10 +1715,10 @@ Timezone: {timezone_str}
         else:
             text = cleaned_text
 
-        if text is None and reaction is None and image_spec is None and schedule_spec is None:
+        if text is None and reaction is None and media_spec is None and schedule_spec is None:
             return None, None, None, None
 
-        return text, reaction, image_spec, schedule_spec
+        return text, reaction, media_spec, schedule_spec
     async def _call_vision_model(
         self,
         model_name: str,
@@ -1454,8 +1776,8 @@ Timezone: {timezone_str}
         caption: str,
         image_id: Optional[str] = None,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
-    ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], str, Optional[Dict[str, Any]]]:
-        """Dispatches photo to the primary multimodal model to generate a reply, reaction, image spec, visual description, and schedule spec."""
+    ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
+        """Dispatches photo to the primary multimodal model to generate a reply, reaction, media spec, visual description, and schedule spec."""
         model_name = self.params.model_name
         api_key = self.params.model_api_key
         api_base = self.params.model_api_base
@@ -1515,6 +1837,8 @@ Timezone: {timezone_str}
         cleaned_text, image_description = self._extract_image_description(raw_trimmed)
         cleaned_text, schedule_spec = self._extract_schedule(cleaned_text)
         cleaned_text, image_spec = self._extract_generate_image(cleaned_text)
+        cleaned_text, video_spec = self._extract_generate_video(cleaned_text)
+        media_spec = video_spec or image_spec
         cleaned_text, reaction = self._extract_reaction(cleaned_text)
         # The photo prompt demands an <IMAGE_DESCRIPTION> block even on silent turns, so <NO_REPLY>
         # routinely arrives next to other protocol blocks; strip it and let an empty remainder
@@ -1532,7 +1856,7 @@ Timezone: {timezone_str}
         else:
             text = cleaned_text
 
-        return text, reaction, image_spec, image_description, schedule_spec
+        return text, reaction, media_spec, image_description, schedule_spec
 
     def _extract_image_from_interaction(self, interaction: Any) -> Optional[bytes]:
         """Extracts decoded image bytes from a Google Interactions API response."""
@@ -1792,6 +2116,296 @@ Timezone: {timezone_str}
                 self._log_debug_payload(f"IMAGE RESPONSE (GenAI Imagen SDK: {img_name})", "<image data received>")
                 return response.generated_images[0].image.image_bytes
             raise
+    @staticmethod
+    def _is_valid_video_api_url(url: str, api_base: str) -> bool:
+        """Allows only HTTPS URLs on the configured video API origin under /videos/."""
+        try:
+            base = urlparse(api_base)
+            target = urlparse(url)
+        except Exception:
+            return False
+        if target.scheme != base.scheme or target.scheme not in ("http", "https"):
+            return False
+        if not target.netloc:
+            return False
+        allowed_hosts = {base.netloc.lower()}
+        if (base.hostname or "").lower().endswith("openrouter.ai"):
+            allowed_hosts.update({"openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai"})
+        if target.netloc.lower() not in allowed_hosts:
+            return False
+        base_path = base.path.rstrip("/")
+        return target.path.startswith(f"{base_path}/videos/")
+
+    @staticmethod
+    def _redact_video_debug(value: Any) -> Any:
+        """Masks data URLs and signed result URLs before writing video API traffic to debug logs."""
+        if isinstance(value, dict):
+            redacted: Dict[str, Any] = {}
+            for key, item in value.items():
+                if key == "urls" and isinstance(item, list):
+                    redacted[key] = ["<redacted signed URL>"] * len(item)
+                elif isinstance(item, str) and item.lower().startswith("data:"):
+                    redacted[key] = f"<data URL {len(item)} chars>"
+                else:
+                    redacted[key] = LLMClient._redact_video_debug(item)
+            return redacted
+        if isinstance(value, list):
+            return [LLMClient._redact_video_debug(item) for item in value]
+        return value
+
+    async def _build_video_reference_entries(
+        self,
+        reference_images: Optional[List[Union[bytes, str]]],
+        reference_videos: Optional[List[Union[bytes, str]]],
+        reference_audios: Optional[List[Union[bytes, str]]],
+        ratio: str,
+    ) -> List[Dict[str, Any]]:
+        """Converts reference media into OpenRouter input_references entries."""
+        images = [item for item in (reference_images or []) if item]
+        videos = [item for item in (reference_videos or []) if item]
+        audios = [item for item in (reference_audios or []) if item]
+        if len(images) > VIDEO_MAX_REFERENCE_IMAGES:
+            logger.warning("Truncating reference_images from %d to %d", len(images), VIDEO_MAX_REFERENCE_IMAGES)
+            images = images[:VIDEO_MAX_REFERENCE_IMAGES]
+        if len(videos) > VIDEO_MAX_REFERENCE_VIDEOS:
+            logger.warning("Truncating reference_videos from %d to %d", len(videos), VIDEO_MAX_REFERENCE_VIDEOS)
+            videos = videos[:VIDEO_MAX_REFERENCE_VIDEOS]
+        if len(audios) > VIDEO_MAX_REFERENCE_AUDIOS:
+            logger.warning("Truncating reference_audios from %d to %d", len(audios), VIDEO_MAX_REFERENCE_AUDIOS)
+            audios = audios[:VIDEO_MAX_REFERENCE_AUDIOS]
+
+        entries: List[Dict[str, Any]] = []
+        for item in images:
+            if isinstance(item, str):
+                if not item.lower().startswith("https://"):
+                    raise VideoGenerationError("Reference image URLs must use https://")
+                url = item
+            else:
+                compressed = compress_image(bytes(item), max_dim=1280, quality=85)
+                url = f"data:image/jpeg;base64,{base64.b64encode(compressed).decode('utf-8')}"
+            entries.append({"type": "image_url", "image_url": {"url": url}})
+
+        for item in videos:
+            if isinstance(item, str):
+                if not item.lower().startswith("https://"):
+                    raise VideoGenerationError("Reference video URLs must use https://")
+                url = item
+            else:
+                normalized = await normalize_video_for_meta(bytes(item), ratio)
+                url = f"data:video/mp4;base64,{base64.b64encode(normalized).decode('utf-8')}"
+            entries.append({"type": "video_url", "video_url": {"url": url}})
+
+        for item in audios:
+            if isinstance(item, str):
+                if not item.lower().startswith("https://"):
+                    raise VideoGenerationError("Reference audio URLs must use https://")
+                url = item
+            else:
+                normalized = await normalize_audio_for_meta(bytes(item))
+                url = f"data:audio/mpeg;base64,{base64.b64encode(normalized).decode('utf-8')}"
+            entries.append({"type": "audio_url", "audio_url": {"url": url}})
+
+        return entries
+
+    async def generate_video(
+        self,
+        prompt: str,
+        duration: Optional[int] = None,
+        ratio: Optional[str] = None,
+        mode: str = "generate",
+        reference_images: Optional[List[Union[bytes, str]]] = None,
+        reference_videos: Optional[List[Union[bytes, str]]] = None,
+        reference_audios: Optional[List[Union[bytes, str]]] = None,
+        safety_identifier: Optional[str] = None,
+    ) -> bytes:
+        """Generates or edits a video through the OpenRouter Video API.
+
+        Provider content-policy blocks are normalized to VideoSafetyBlockedError.
+        """
+        model_name = self.params.model_video_name
+        try:
+            return await self._generate_video_request(
+                prompt=prompt,
+                duration=duration,
+                ratio=ratio,
+                mode=mode,
+                reference_images=reference_images,
+                reference_videos=reference_videos,
+                reference_audios=reference_audios,
+                safety_identifier=safety_identifier,
+            )
+        except VideoSafetyBlockedError:
+            raise
+        except Exception as e:
+            self._log_debug_payload(
+                f"VIDEO ERROR ({model_name})", f"{type(e).__name__}: {e}"
+            )
+            if _VIDEO_SAFETY_BLOCK_RE.search(str(e)):
+                logger.warning("Video provider blocked generation for content policy: %s", e)
+                raise VideoSafetyBlockedError(str(e)) from e
+            raise
+
+    async def _generate_video_request(
+        self,
+        prompt: str,
+        duration: Optional[int],
+        ratio: Optional[str],
+        mode: str,
+        reference_images: Optional[List[Union[bytes, str]]],
+        reference_videos: Optional[List[Union[bytes, str]]],
+        reference_audios: Optional[List[Union[bytes, str]]],
+        safety_identifier: Optional[str],
+    ) -> bytes:
+        video_name = self.params.model_video_name
+        video_key = self.params.effective_video_api_key
+        video_base = self.params.effective_video_api_base
+        default_duration, default_ratio = self._video_defaults()
+        duration_value = (
+            coerce_video_duration(duration, default_duration, clamp=True)
+            if duration is not None
+            else default_duration
+        )
+        ratio_value = (
+            coerce_video_ratio(ratio, default_ratio)
+            if ratio is not None
+            else default_ratio
+        )
+        mode_value = (mode or "").strip().lower()
+        is_modify = mode_value in (
+            "modify", "edit", "editing", "change", "alter", "modification"
+        ) or mode_value.startswith(("modif", "edit", "chang", "alter"))
+        task = "edit" if is_modify else "generate"
+
+        references = await self._build_video_reference_entries(
+            reference_images, reference_videos, reference_audios, ratio_value
+        )
+        payload: Dict[str, Any] = {
+            "model": video_name,
+            "prompt": prompt,
+            "duration": duration_value,
+            "aspect_ratio": ratio_value,
+            "resolution": VIDEO_RESOLUTION,
+            "task": task,
+        }
+        if references:
+            payload["input_references"] = references
+        if safety_identifier is not None and str(safety_identifier).strip():
+            sid = str(safety_identifier).strip()[:64]
+            payload["safety_identifier"] = sid
+            payload["user"] = sid
+
+        headers = {
+            "Authorization": f"Bearer {video_key}",
+            "Content-Type": "application/json",
+        }
+        headers.update(self._openrouter_app_headers(video_base))
+        auth_headers = {"Authorization": f"Bearer {video_key}"}
+        auth_headers.update(self._openrouter_app_headers(video_base))
+
+        session = await self._get_session()
+        submit_url = video_base.rstrip("/") + "/videos"
+        debug_payload = json.dumps(
+            self._redact_video_debug(payload), indent=2, ensure_ascii=False
+        )
+        self._log_debug_payload(f"VIDEO REQUEST: {submit_url}", debug_payload)
+        async with session.post(
+            submit_url, headers=headers, json=payload, allow_redirects=False
+        ) as resp:
+            resp_text = await resp.text()
+            if resp.status not in (200, 201, 202):
+                self._log_debug_payload(
+                    f"VIDEO RESPONSE ({resp.status}): {submit_url}", resp_text
+                )
+                raise VideoGenerationError(f"Video generation error {resp.status}: {resp_text}")
+            try:
+                job = json.loads(resp_text)
+            except ValueError as e:
+                raise VideoGenerationError(f"Invalid video submit response: {resp_text[:200]}") from e
+            self._log_debug_payload(
+                f"VIDEO RESPONSE ({resp.status}): {submit_url}",
+                json.dumps(self._redact_video_debug(job), indent=2, ensure_ascii=False),
+            )
+
+        if not isinstance(job, dict) or job.get("error"):
+            raise VideoGenerationError(f"Video submit failed: {job}")
+        job_id = job.get("id")
+        polling_url = job.get("polling_url")
+        if polling_url and str(polling_url).startswith("/"):
+            base = urlparse(video_base)
+            polling_url = urljoin(f"{base.scheme}://{base.netloc}", str(polling_url))
+        elif not polling_url and job_id:
+            polling_url = f"{video_base.rstrip('/')}/videos/{job_id}"
+        if not job_id or not polling_url:
+            raise VideoGenerationError(f"Video submit response missing id/polling_url: {job}")
+        if not self._is_valid_video_api_url(str(polling_url), video_base):
+            raise VideoGenerationError(f"Refusing unexpected video polling URL: {polling_url}")
+
+        deadline = time.monotonic() + VIDEO_POLL_TIMEOUT_SEC
+        poll_data = job
+        while True:
+            status = str(poll_data.get("status") or "")
+            if status == "completed":
+                break
+            if status in ("failed", "cancelled", "expired"):
+                error = poll_data.get("error")
+                if isinstance(error, dict):
+                    error = error.get("message") or json.dumps(error)
+                raise VideoGenerationError(f"Video generation {status}: {error or 'unknown error'}")
+            if time.monotonic() >= deadline:
+                raise VideoGenerationError(
+                    f"Video generation timed out after {VIDEO_POLL_TIMEOUT_SEC}s"
+                )
+            await asyncio.sleep(VIDEO_POLL_INTERVAL_SEC)
+            async with session.get(
+                str(polling_url), headers=auth_headers, allow_redirects=False
+            ) as poll_resp:
+                poll_text = await poll_resp.text()
+                if poll_resp.status != 200:
+                    self._log_debug_payload(
+                        f"VIDEO RESPONSE ({poll_resp.status}): {polling_url}", poll_text
+                    )
+                    raise VideoGenerationError(
+                        f"Video status poll error {poll_resp.status}: {poll_text}"
+                    )
+                try:
+                    poll_data = json.loads(poll_text)
+                except ValueError as e:
+                    raise VideoGenerationError(
+                        f"Invalid video poll response: {poll_text[:200]}"
+                    ) from e
+                self._log_debug_payload(
+                    f"VIDEO RESPONSE ({poll_resp.status}): {polling_url}",
+                    json.dumps(self._redact_video_debug(poll_data), indent=2, ensure_ascii=False),
+                )
+
+        unsigned_urls = poll_data.get("unsigned_urls")
+        content_url = ""
+        if isinstance(unsigned_urls, list) and unsigned_urls:
+            content_url = str(unsigned_urls[0])
+        else:
+            content_url = f"{video_base.rstrip('/')}/videos/{job_id}/content"
+        if not self._is_valid_video_api_url(content_url, video_base):
+            raise VideoGenerationError(f"Refusing unexpected video download URL: {content_url}")
+
+        async with session.get(
+            content_url, headers=auth_headers, allow_redirects=False
+        ) as video_resp:
+            if video_resp.status != 200:
+                err_text = await video_resp.text()
+                self._log_debug_payload(
+                    f"VIDEO RESPONSE ({video_resp.status}): {content_url}", err_text
+                )
+                raise VideoGenerationError(
+                    f"Video download error {video_resp.status}: {err_text}"
+                )
+            content = await video_resp.read()
+        self._log_debug_payload(
+            "VIDEO DOWNLOAD", f"<video data received: {len(content)} bytes>"
+        )
+        if not content:
+            raise VideoGenerationError("Video download returned empty content")
+        return content
+
     async def generate_spontaneous_message(
         self,
         system_prompt: str,

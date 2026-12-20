@@ -10,10 +10,12 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 
 - **Single Group Restriction**: Locks exclusively to an authorized `GROUP_CHAT_ID`. If added to unauthorized chats, it logs an alert and leaves automatically.
 - **Strict Private Admin Interface**: Administrative slash commands are only accepted in private chats with authorized `ADMIN_USERIDS`.
-- **Pure LLM Autonomy**: Decides dynamically whether to reply, react with an emoji, request image generation/editing, or remain silent (`<NO_REPLY>`).
+- **Pure LLM Autonomy**: Decides dynamically whether to reply, react with an emoji, request image/video generation/editing, or remain silent (`<NO_REPLY>`).
 - **No Consecutive Duplicates**: A text reply that repeats the bot's own previous group message (identical or at least 90% similar after normalization) is suppressed before dispatch, for conversational, scheduled, and spontaneous messages alike.
 - **Debounced Cooldown Timer**: Rapid consecutive messages reset a debounce timer (`cooldown_sec`), batching human chatter into a cohesive context before model evaluation.
 - **Multimodal Image Support**: Ingests photos directly, generates visual descriptions, and supports text-to-image and image-to-image editing using `<GENERATE_IMAGE>`.
+- **Video Generation & Editing**: Supports text-to-video and video editing (`<GENERATE_VIDEO>`) through the OpenRouter Video API, defaulting to `meta/muse-video-2` with 6-second 16:9 output (overridable per request via `Duration:` and `Ratio:`); reference images, videos, and audio/voice clips can be attached from replies or stored message IDs (`Reference Images:`, `Reference Videos:`, `Reference Audios:`), with the requesting Telegram user ID sent as `safety_identifier`.
+- **Generation Progress Notices**: Before starting an image or video generation/edit, the bot posts a short in-character `Status:` message (from the model, with a localized fallback) as a reply to the trigger so the group sees that work has started; the final image/video still carries its own caption.
 - **Dynamic Memory Management**: Automatically distills facts, group dynamics, and inside jokes every 20 messages into `pletykas-memory.json` with rolling `.bak` backups.
 - **Two-Tier Memory**: Aging facts are demoted to a deep store (`pletykas-deepmemory.json`); relevant deep entries are recalled automatically by embedding similarity and injected into the prompt only when they clear the relevance threshold.
 - **Quiet Hours & Chat Revival**: Optional sleep schedule (`/sleep`) and unprompted conversational revival with polls or banter (`/spontaneous`).
@@ -27,8 +29,9 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 
 - **Primary Conversational & Vision Model** (`MODEL_NAME`): Default `deepseek-flash` (or Google Gemini/Gemma models). Handles both text conversation and incoming photo interpretation, so it must support multimodal input when photos are used.
 - **Image Generation Model** (`MODEL_IMAGE_NAME`, `MODEL_IMAGE_SIZE`): Default `gemini-3.1-flash-lite-image` (or OpenAI DALL-E / compatible image endpoints), default size `1K`.
+- **Video Generation Model** (`MODEL_VIDEO_NAME`, `MODEL_VIDEO_DURATION`, `MODEL_VIDEO_RATIO`): Defaults to `meta/muse-video-2` through the OpenRouter Video API (`MODEL_VIDEO_API_BASE=https://openrouter.ai/api/v1`), 6 seconds at 16:9 and 720p; `MODEL_VIDEO_API_KEY` falls back to `MODEL_API_KEY`. Requests submit, poll, and download asynchronously. Local video/audio references are normalized with `ffmpeg` to 24 fps 720p-class sizes and MP3 before submission.
 - **Embedding Model** (`MODEL_EMBED_NAME`): OpenAI-compatible `/embeddings` route for deep-memory recall, default `google/gemini-embedding-2`. Falls back to the primary key/base unless `MODEL_EMBED_*` is set. Changing the model, `MODEL_EMBED_DIM`, or the effective base invalidates the sidecar vector cache, which is re-embedded automatically on startup.
-- **OpenRouter App Attribution**: Requests to `openrouter.ai` API bases (chat, vision, embeddings, images) carry `HTTP-Referer: https://github.com/nonoo/pletykas-telegram-bot/` and `X-OpenRouter-Title: Pletykas` headers, so usage appears under the app's name in OpenRouter logs and rankings. Non-OpenRouter endpoints never receive them; no settings.
+- **OpenRouter App Attribution**: Requests to `openrouter.ai` API bases (chat, vision, embeddings, images, video) carry `HTTP-Referer: https://github.com/nonoo/pletykas-telegram-bot/` and `X-OpenRouter-Title: Pletykas` headers, so usage appears under the app's name in OpenRouter logs and rankings. Non-OpenRouter endpoints never receive them; no settings.
 
 ---
 
@@ -58,6 +61,12 @@ MODEL_IMAGE_API_BASE=""
 MODEL_IMAGE_SIZE="1K"
 MODEL_IMAGE_THINKING_LEVEL=""
 
+MODEL_VIDEO_NAME="meta/muse-video-2" # OpenRouter Video API model (requires ffmpeg for local media refs)
+MODEL_VIDEO_API_KEY="" # Empty falls back to MODEL_API_KEY (OpenRouter key for the default base)
+MODEL_VIDEO_API_BASE="https://openrouter.ai/api/v1"
+MODEL_VIDEO_DURATION="6" # Whole seconds, 4-30
+MODEL_VIDEO_RATIO="16:9" # 16:9, 9:16, 1:1, 4:3, 3:4, or 21:9
+
 MODEL_EMBED_NAME="google/gemini-embedding-2" # Deep-memory recall embeddings
 MODEL_EMBED_API_KEY="" # Empty falls back to MODEL_API_KEY
 MODEL_EMBED_API_BASE="" # Empty falls back to MODEL_API_BASE
@@ -71,6 +80,8 @@ Execute `run.sh` to initialize the virtual environment, install dependencies, an
 ```bash
 ./run.sh
 ```
+
+> Video/audio references require `ffmpeg` (and `ffprobe`) on the host; the container image installs it automatically.
 
 ### 3. Containerized Deployment
 

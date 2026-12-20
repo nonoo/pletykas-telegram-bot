@@ -2,9 +2,44 @@ import argparse
 import logging
 import os
 import sys
-from typing import List, Optional
+from typing import Any, List, Optional
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_VIDEO_MODEL_NAME = "meta/muse-video-2"
+DEFAULT_VIDEO_API_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_VIDEO_DURATION = 6
+DEFAULT_VIDEO_RATIO = "16:9"
+VIDEO_MIN_DURATION = 4
+VIDEO_MAX_DURATION = 30
+ALLOWED_VIDEO_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+
+
+def coerce_video_duration(value: Any, default: int = DEFAULT_VIDEO_DURATION, clamp: bool = False) -> int:
+    """Returns a whole-second duration in the Muse Video 2 range, or default.
+
+    With clamp=True, out-of-range integers are clamped to the nearest valid bound
+    (used for model-requested per-clip overrides such as 3 -> 4 seconds).
+    """
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    if VIDEO_MIN_DURATION <= seconds <= VIDEO_MAX_DURATION:
+        return seconds
+    if clamp:
+        return max(VIDEO_MIN_DURATION, min(VIDEO_MAX_DURATION, seconds))
+    return default
+
+
+def coerce_video_ratio(value: Any, default: str = DEFAULT_VIDEO_RATIO) -> str:
+    """Returns a supported Muse Video 2 aspect ratio, or default."""
+    ratio = str(value or "").strip()
+    candidates = (ratio, ratio.replace("/", ":").replace("x", ":").replace("X", ":"))
+    for candidate in candidates:
+        if candidate in ALLOWED_VIDEO_RATIOS:
+            return candidate
+    return default
 
 
 class Params:
@@ -32,6 +67,13 @@ class Params:
         self.model_image_size: str = "1K"
         self.model_image_thinking_level: str = ""
 
+        # Video generation / editing model (OpenRouter Video API by default)
+        self.model_video_name: str = DEFAULT_VIDEO_MODEL_NAME
+        self.model_video_api_key: str = ""
+        self.model_video_api_base: str = DEFAULT_VIDEO_API_BASE
+        self.model_video_duration: int = DEFAULT_VIDEO_DURATION
+        self.model_video_ratio: str = DEFAULT_VIDEO_RATIO
+
         # Embedding model for deep-memory retrieval (OpenAI-compatible /embeddings route)
         self.model_embed_name: str = "google/gemini-embedding-2"
         self.model_embed_api_key: str = ""
@@ -52,6 +94,14 @@ class Params:
     @property
     def effective_image_thinking_level(self) -> str:
         return self.model_image_thinking_level or self.model_thinking_level
+
+    @property
+    def effective_video_api_key(self) -> str:
+        return self.model_video_api_key or self.model_api_key
+
+    @property
+    def effective_video_api_base(self) -> str:
+        return self.model_video_api_base or DEFAULT_VIDEO_API_BASE
 
 
     # Embeddings fall back to the PRIMARY key/base when unset. For a future
@@ -190,6 +240,38 @@ class Params:
             help="Thinking level for image model (e.g. minimal, low, medium, high, 0; empty disables)",
         )
 
+        # Video generation model (OpenRouter Video API)
+        parser.add_argument(
+            "--model-video-name",
+            dest="model_video_name",
+            default=os.environ.get("MODEL_VIDEO_NAME", DEFAULT_VIDEO_MODEL_NAME),
+            help="Video generation/editing model name (default: meta/muse-video-2)",
+        )
+        parser.add_argument(
+            "--model-video-api-key",
+            dest="model_video_api_key",
+            default=os.environ.get("MODEL_VIDEO_API_KEY", ""),
+            help="API key for video model (falls back to primary API key)",
+        )
+        parser.add_argument(
+            "--model-video-api-base",
+            dest="model_video_api_base",
+            default=os.environ.get("MODEL_VIDEO_API_BASE", DEFAULT_VIDEO_API_BASE),
+            help=f"Base URL for video model API (default: {DEFAULT_VIDEO_API_BASE})",
+        )
+        parser.add_argument(
+            "--model-video-duration",
+            dest="model_video_duration",
+            default=os.environ.get("MODEL_VIDEO_DURATION", str(DEFAULT_VIDEO_DURATION)),
+            help="Default video duration in whole seconds (4-30, default: 6)",
+        )
+        parser.add_argument(
+            "--model-video-ratio",
+            dest="model_video_ratio",
+            default=os.environ.get("MODEL_VIDEO_RATIO", DEFAULT_VIDEO_RATIO),
+            help="Default video aspect ratio (default: 16:9)",
+        )
+
         # Embedding model (deep-memory retrieval)
         parser.add_argument(
             "--model-embed-name",
@@ -260,6 +342,11 @@ class Params:
         self.model_image_api_base = parsed_args.model_image_api_base.strip()
         self.model_image_size = parsed_args.model_image_size.strip()
         self.model_image_thinking_level = parsed_args.model_image_thinking_level.strip()
+        self.model_video_name = parsed_args.model_video_name.strip() or DEFAULT_VIDEO_MODEL_NAME
+        self.model_video_api_key = parsed_args.model_video_api_key.strip()
+        self.model_video_api_base = parsed_args.model_video_api_base.strip()
+        self.model_video_duration = coerce_video_duration(parsed_args.model_video_duration)
+        self.model_video_ratio = coerce_video_ratio(parsed_args.model_video_ratio)
         self.model_embed_name = parsed_args.model_embed_name.strip()
         self.model_embed_api_key = parsed_args.model_embed_api_key.strip()
         self.model_embed_api_base = parsed_args.model_embed_api_base.strip()

@@ -29,7 +29,13 @@ from telegram.ext import (
 )
 
 from deepmem import DeepMemoryIndex, sidecar_path_for
-from llm import LLMClient, ImageSafetyBlockedError, compress_image, sanitize_reply_text
+from llm import (
+    LLMClient,
+    ImageSafetyBlockedError,
+    VideoSafetyBlockedError,
+    compress_image,
+    sanitize_reply_text,
+)
 from memory import MemoryManager, validate_memory_dict
 from params import Params
 from state import CHAT_HISTORY_SIZE, StateManager
@@ -147,6 +153,10 @@ REPEAT_SIMILARITY_THRESHOLD = 0.9
 REPEAT_FUZZY_MIN_CHARS = 8
 # Number of replied-to photos kept so a reply can edit an image older than the chat history window.
 REPLY_PHOTO_CACHE_SIZE = 8
+# Replied-to video/audio metadata kept beyond the history window; bytes are downloaded on demand.
+REPLY_AV_CACHE_SIZE = 8
+# In-memory LRU for downloaded/generated media bytes, keyed "<kind>:<message_id>".
+MEDIA_BYTES_CACHE_SIZE = 8
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 
@@ -388,6 +398,10 @@ class BotHandlers:
         self._active_evaluations: set[int] = set()
         # Message ID (str) → base64 photo of the message a user replied to, oldest evicted first.
         self._reply_photo_cache: Dict[str, str] = {}
+        # Message ID (str) → metadata for a replied-to video/audio message outside history.
+        self._reply_av_cache: Dict[str, Dict[str, Any]] = {}
+        # "<kind>:<message id>" → downloaded/generated video or audio bytes (bounded LRU).
+        self._media_bytes_cache: Dict[str, bytes] = {}
         self._waiting_for_memory_upload: set[int] = set()
         self._waiting_for_prompt_upload: set[int] = set()
         self._waiting_for_deepmemory_upload: set[int] = set()
@@ -437,6 +451,90 @@ class BotHandlers:
         preview = normalize_message_text(text)[:120]
         logger.warning("Suppressed repeated bot message (identical/near-identical to previous group message): %s", preview)
         self._log_debug_group_msg("SUPPRESSED", f"Duplicate reply not sent (matches previous bot message): {preview}")
+        return True
+
+    @staticmethod
+    def _format_generation_error_detail(error: Exception, max_len: int = 300) -> str:
+        """Returns a short, sanitized provider/runtime error detail for chat reporting."""
+        detail = sanitize_reply_text(str(error)) or type(error).__name__
+        detail = re.sub(
+            r"(?i)(bearer\s+|api[_ -]?key\s*[=:]\s*|sk-)[A-Za-z0-9._-]+",
+            r"\1<redacted>",
+            detail,
+        )
+        detail = " ".join(detail.split())
+        if len(detail) > max_len:
+            detail = detail[: max_len - 1].rstrip() + "…"
+        return detail or type(error).__name__
+
+    async def _send_generation_status(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        trigger_msg_id: Optional[int],
+        is_direct_trigger: bool,
+        status_text: str,
+        kind: str,
+    ) -> bool:
+        """Sends a short in-character notice before image/video generation starts."""
+        text = sanitize_reply_text(status_text or "") or ""
+        if not text:
+            lang = self.state.get_language().lower()
+            hungarian = "hungarian" in lang or "magyar" in lang
+            if kind == "video":
+                text = (
+                    "🎥 Készítem a videót, egy pillanat…"
+                    if hungarian
+                    else "🎥 Working on the video, one moment…"
+                )
+            else:
+                text = (
+                    "🎨 Készítem a képet, egy pillanat…"
+                    if hungarian
+                    else "🎨 Working on the image, one moment…"
+                )
+        if self._suppress_repeated_reply(text, context):
+            return False
+        reply_to_id = trigger_msg_id if is_direct_trigger else None
+        try:
+            sent_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_to_message_id=reply_to_id,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as pe:
+            logger.debug("Failed sending generation status with HTML parse mode (%s), falling back to plain text", pe)
+            try:
+                sent_msg = await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_to_message_id=reply_to_id,
+                )
+            except Exception as e:
+                logger.warning("Failed to send %s generation status message: %s", kind, e)
+                return False
+        now_str = self.state.get_current_time_str()
+        reply_info = f" | Reply to msg ID: {reply_to_id}" if reply_to_id else ""
+        self._log_debug_group_msg(
+            "OUTGOING",
+            f"Chat ID: {chat_id} | Message ID: {sent_msg.message_id}{reply_info}\n"
+            f"Type: Generation Status ({kind})\nText: {text}",
+        )
+        entry = {
+            "id": sent_msg.message_id,
+            "from_user_id": context.bot.id,
+            "from_user_name": context.bot.first_name or "Pletykas",
+            "timestamp_epoch": time.time(),
+            "timestamp_str": now_str,
+            "reply_to_msg_id": reply_to_id,
+            "reply_to_user_name": None,
+            "text": text,
+            "media_type": "none",
+            "media_b64": None,
+        }
+        self.state.append_chat_message(entry)
+        self.state.append_memory_message(entry)
         return True
 
 
@@ -1515,8 +1613,8 @@ class BotHandlers:
         )
 
     @staticmethod
-    def _normalize_image_mode(mode: str) -> str:
-        """Normalizes image-action drift ('edit'/'change' → 'modify', 'new'/'create' → 'generate')."""
+    def _normalize_media_mode(mode: str) -> str:
+        """Normalizes image/video action drift ('edit'/'change' → 'modify', 'new'/'create' → 'generate')."""
         value = (mode or "").strip().lower()
         if value in ("modify", "edit", "editing", "change", "alter", "modification"):
             return "modify"
@@ -1527,6 +1625,11 @@ class BotHandlers:
         if value.startswith(("generat", "creat")):
             return "generate"
         return value or "generate"
+
+    @staticmethod
+    def _normalize_image_mode(mode: str) -> str:
+        """Backward-compatible alias for media mode normalization."""
+        return BotHandlers._normalize_media_mode(mode)
 
     def _cache_reply_photo(self, message_id: str, media_b64: str) -> None:
         """Stores a replied-to photo, evicting the oldest entry once the cap is reached."""
@@ -1565,6 +1668,547 @@ class BotHandlers:
             self._cache_reply_photo(key, base64.b64encode(compressed).decode("utf-8"))
         except Exception as e:
             logger.warning("Failed to download replied-to photo %s: %s", key, e)
+
+    def _cache_replied_av(self, message: Any) -> None:
+        """Caches metadata of a replied-to video/audio message outside the history window.
+
+        Only the Telegram file_id is stored; bytes are downloaded on demand when a video action
+        actually uses the media, keeping the state file and memory footprint small.
+        """
+        reply = getattr(message, "reply_to_message", None)
+        if reply is None:
+            return
+        key = str(getattr(reply, "message_id", "") or "").strip()
+        if not key or key in self._reply_av_cache:
+            return
+        entry: Optional[Dict[str, Any]] = None
+        video = getattr(reply, "video", None)
+        video_note = getattr(reply, "video_note", None)
+        media_video = video or video_note
+        if media_video is not None:
+            file_id = getattr(media_video, "file_id", None)
+            if isinstance(file_id, str) and file_id:
+                dur = getattr(media_video, "duration", 0) or 0
+                label = f"[Video note {dur}s]" if video_note is not None else (
+                    f"[Video {dur}s]" if dur else "[Video]"
+                )
+                entry = {
+                    "id": key,
+                    "media_type": "video",
+                    "media_file_id": file_id,
+                    "text": label,
+                }
+        if entry is None:
+            voice = getattr(reply, "voice", None)
+            audio = getattr(reply, "audio", None)
+            if voice is not None:
+                file_id = getattr(voice, "file_id", None)
+                if isinstance(file_id, str) and file_id:
+                    dur = getattr(voice, "duration", 0) or 0
+                    entry = {
+                        "id": key,
+                        "media_type": "audio",
+                        "media_file_id": file_id,
+                        "text": f"[Voice message {dur}s]",
+                    }
+            elif audio is not None:
+                file_id = getattr(audio, "file_id", None)
+                if isinstance(file_id, str) and file_id:
+                    fname = getattr(audio, "file_name", None) or "audio"
+                    entry = {
+                        "id": key,
+                        "media_type": "audio",
+                        "media_file_id": file_id,
+                        "text": f"[Audio: {fname}]",
+                    }
+        if entry is None:
+            return
+        if any(
+            str(item.get("id")) == key
+            and item.get("media_type") == entry["media_type"]
+            and (item.get("media_b64") or item.get("media_file_id"))
+            for item in self.state.get_chat_history()
+        ):
+            return
+        self._reply_av_cache[key] = entry
+        while len(self._reply_av_cache) > REPLY_AV_CACHE_SIZE:
+            self._reply_av_cache.pop(next(iter(self._reply_av_cache)), None)
+
+    def _cache_media_bytes(self, kind: str, message_id: Any, data: bytes) -> None:
+        key = f"{kind}:{str(message_id or '').strip()}"
+        if not data or key.endswith(":"):
+            return
+        self._media_bytes_cache.pop(key, None)
+        self._media_bytes_cache[key] = data
+        while len(self._media_bytes_cache) > MEDIA_BYTES_CACHE_SIZE:
+            self._media_bytes_cache.pop(next(iter(self._media_bytes_cache)), None)
+
+    def _cached_media_bytes(self, kind: str, message_id: Any) -> Optional[bytes]:
+        key = f"{kind}:{str(message_id or '').strip()}"
+        return self._media_bytes_cache.get(key)
+
+    @staticmethod
+    def _entry_media_kind(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not entry:
+            return None
+        media_type = entry.get("media_type")
+        if media_type == "photo":
+            return "image"
+        if media_type == "video":
+            return "video"
+        if media_type in ("audio", "voice"):
+            return "audio"
+        return None
+
+    def _entry_has_media(self, entry: Optional[Dict[str, Any]], kind: str) -> bool:
+        if not entry:
+            return False
+        if kind == "image":
+            return bool(entry.get("media_b64"))
+        entry_id = str(entry.get("id") or "").strip()
+        return bool(
+            entry.get("media_b64")
+            or entry.get("media_file_id")
+            or self._cached_media_bytes(kind, entry_id)
+        )
+
+    def _cached_media_entry(
+        self, message_id: Any, kind: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        key = str(message_id or "").strip()
+        if not key:
+            return None
+        if kind in (None, "image"):
+            photo = self._cached_photo_entry(key)
+            if photo is not None:
+                return photo
+        if kind in (None, "video", "audio"):
+            entry = self._reply_av_cache.get(key)
+            if entry is not None and (kind is None or entry.get("media_type") == kind):
+                return entry
+        return None
+
+    def _find_media_by_id(
+        self, message_id: Any, kind: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Finds a photo/video/audio history or reply-cache entry by Telegram message ID."""
+        target = str(message_id or "").strip()
+        if not target:
+            return None
+        for item in reversed(self.state.get_chat_history()):
+            if str(item.get("id")) != target:
+                continue
+            entry_kind = self._entry_media_kind(item)
+            if entry_kind and (kind is None or entry_kind == kind) and self._entry_has_media(item, entry_kind):
+                return item
+        return self._cached_media_entry(target, kind)
+
+    def _find_media_in_reply_chain(
+        self, message_id: Any, kind: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Walks up to three reply hops to find referenced photo/video/audio media."""
+        history = self.state.get_chat_history()
+        current = str(message_id or "").strip()
+        seen = set()
+        for _ in range(4):
+            if not current or current in seen:
+                break
+            seen.add(current)
+            entry = next((item for item in history if str(item.get("id")) == current), None)
+            if entry is None:
+                return self._cached_media_entry(current, kind)
+            entry_kind = self._entry_media_kind(entry)
+            if (
+                entry_kind
+                and (kind is None or entry_kind == kind)
+                and self._entry_has_media(entry, entry_kind)
+            ):
+                return entry
+            cached = self._cached_media_entry(current, kind)
+            if cached is not None:
+                return cached
+            current = str(entry.get("reply_to_msg_id") or "").strip()
+        return None
+
+    async def _resolve_media_entry_bytes(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        entry: Optional[Dict[str, Any]],
+        kind: str,
+    ) -> Optional[bytes]:
+        if not entry:
+            return None
+        entry_id = str(entry.get("id") or "").strip()
+        cached = self._cached_media_bytes(kind, entry_id)
+        if cached is not None:
+            return cached
+        b64 = entry.get("media_b64")
+        if b64:
+            try:
+                data = base64.b64decode(b64)
+            except (TypeError, ValueError):
+                data = None
+            if data:
+                self._cache_media_bytes(kind, entry_id, data)
+                return data
+        file_id = entry.get("media_file_id")
+        if isinstance(file_id, str) and file_id:
+            try:
+                file_obj = await context.bot.get_file(file_id)
+                buf = io.BytesIO()
+                await file_obj.download_to_memory(buf)
+                data = buf.getvalue()
+                if data:
+                    self._cache_media_bytes(kind, entry_id, data)
+                    return data
+            except Exception as e:
+                logger.warning(
+                    "Failed to download %s media for message %s: %s", kind, entry_id, e
+                )
+        return None
+
+    @staticmethod
+    def _is_media_url_token(token: str) -> bool:
+        return str(token or "").strip().lower().startswith(("http://", "https://"))
+
+    def _resolve_photo_entry_by_token(
+        self,
+        token: str,
+        photo_entry: Optional[Dict[str, Any]],
+        trigger_entry: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        key = str(token or "").strip()
+        lower = key.lower()
+        if lower == "reply":
+            if photo_entry and photo_entry.get("media_b64"):
+                return photo_entry
+            if trigger_entry:
+                target_id = trigger_entry.get("reply_to_msg_id")
+                if target_id:
+                    found = self._find_photo_in_reply_chain(target_id)
+                    if found:
+                        return found
+                if self._entry_media_kind(trigger_entry) == "image" and self._entry_has_media(trigger_entry, "image"):
+                    return trigger_entry
+            return None
+        if key.isdigit():
+            return self._find_photo_by_id(key)
+        return None
+
+    def _resolve_av_token_entry(
+        self,
+        token: str,
+        kind: str,
+        trigger_entry: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        key = str(token or "").strip()
+        lower = key.lower()
+        if lower == "reply":
+            if trigger_entry:
+                if (
+                    self._entry_media_kind(trigger_entry) == kind
+                    and self._entry_has_media(trigger_entry, kind)
+                ):
+                    return trigger_entry
+                target_id = trigger_entry.get("reply_to_msg_id")
+                if target_id:
+                    found = self._find_media_in_reply_chain(target_id, kind)
+                    if found:
+                        return found
+            return None
+        if key.isdigit():
+            return self._find_media_by_id(key, kind)
+        return None
+
+    async def _resolve_video_references(
+        self,
+        video_spec: Dict[str, Any],
+        mode: str,
+        photo_entry: Optional[Dict[str, Any]],
+        trigger_entry: Optional[Dict[str, Any]],
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> Tuple[List[Any], List[Any], List[Any], str]:
+        """Resolves Source/Reference Images/Reference Videos/Reference Audios for a video action."""
+        ref_images: List[Any] = []
+        ref_videos: List[Any] = []
+        ref_audios: List[Any] = []
+        errors: List[str] = []
+        seen_ids: Dict[str, set] = {"image": set(), "video": set(), "audio": set()}
+        seen_urls: set = set()
+        mode_key = self._normalize_media_mode(mode)
+
+        async def add_entry(kind: str, entry: Optional[Dict[str, Any]]) -> bool:
+            if not entry:
+                return False
+            entry_id = str(entry.get("id") or "").strip()
+            if entry_id and entry_id in seen_ids[kind]:
+                return True
+            data = await self._resolve_media_entry_bytes(context, entry, kind)
+            if data is None:
+                return False
+            if kind == "image":
+                ref_images.append(data)
+            elif kind == "video":
+                ref_videos.append(data)
+            else:
+                ref_audios.append(data)
+            if entry_id:
+                seen_ids[kind].add(entry_id)
+            return True
+
+        async def add_token(kind: str, token: str) -> bool:
+            token_s = str(token or "").strip()
+            if not token_s:
+                return True
+            lower = token_s.lower()
+            if lower in ("new", "none", "-"):
+                return True
+            if self._is_media_url_token(token_s):
+                if not lower.startswith("https://"):
+                    return False
+                if token_s in seen_urls:
+                    return True
+                seen_urls.add(token_s)
+                if kind == "image":
+                    ref_images.append(token_s)
+                elif kind == "video":
+                    ref_videos.append(token_s)
+                else:
+                    ref_audios.append(token_s)
+                return True
+            if kind == "image":
+                return await add_entry(
+                    "image", self._resolve_photo_entry_by_token(token_s, photo_entry, trigger_entry)
+                )
+            return await add_entry(kind, self._resolve_av_token_entry(token_s, kind, trigger_entry))
+
+        source = str(video_spec.get("source") or "new").strip()
+        source_key = source.lower()
+        source_found = False
+        if source_key not in ("", "new"):
+            if self._is_media_url_token(source):
+                if not source_key.startswith("https://"):
+                    errors.append(f"source URL must use https://: {source}")
+                    source_found = True
+                else:
+                    if source not in seen_urls:
+                        seen_urls.add(source)
+                        ref_videos.append(source)
+                    source_found = True
+            else:
+                source_entry: Optional[Dict[str, Any]] = None
+                if source_key == "reply":
+                    if trigger_entry:
+                        trigger_kind = self._entry_media_kind(trigger_entry)
+                        if trigger_kind and self._entry_has_media(trigger_entry, trigger_kind):
+                            source_entry = trigger_entry
+                    if source_entry is None and trigger_entry:
+                        target_id = trigger_entry.get("reply_to_msg_id")
+                        if target_id:
+                            source_entry = self._find_media_in_reply_chain(target_id)
+                elif source.isdigit():
+                    source_entry = self._find_media_by_id(source)
+                if source_entry is not None:
+                    source_kind = self._entry_media_kind(source_entry)
+                    if source_kind:
+                        if await add_entry(source_kind, source_entry):
+                            source_found = True
+                        else:
+                            errors.append(f"source {source_kind} bytes are unavailable")
+                            source_found = True
+                    else:
+                        logger.warning("Video Source '%s' resolved to a non-media message", source)
+                else:
+                    logger.warning("Video Source '%s' did not resolve to stored media", source)
+
+        if mode_key == "modify" and not source_found:
+            fallback_entry: Optional[Dict[str, Any]] = None
+            if trigger_entry:
+                trigger_kind = self._entry_media_kind(trigger_entry)
+                if (
+                    trigger_kind in ("video", "image")
+                    and self._entry_has_media(trigger_entry, trigger_kind)
+                ):
+                    fallback_entry = trigger_entry
+                elif trigger_entry.get("reply_to_msg_id"):
+                    target_id = trigger_entry.get("reply_to_msg_id")
+                    fallback_entry = (
+                        self._find_media_in_reply_chain(target_id, "video")
+                        or self._find_media_in_reply_chain(target_id, "image")
+                    )
+            if fallback_entry is None and photo_entry and photo_entry.get("media_b64"):
+                fallback_entry = photo_entry
+            if fallback_entry is not None:
+                fallback_kind = self._entry_media_kind(fallback_entry)
+                if fallback_kind in ("video", "image") and await add_entry(fallback_kind, fallback_entry):
+                    source_found = True
+            if not source_found:
+                errors.append("no source video or image is available for modification")
+
+        for token in video_spec.get("reference_images") or []:
+            if not await add_token("image", token):
+                errors.append(f"reference image '{token}' is not available")
+        for token in video_spec.get("reference_videos") or []:
+            if not await add_token("video", token):
+                errors.append(f"reference video '{token}' is not available")
+        for token in video_spec.get("reference_audios") or []:
+            if not await add_token("audio", token):
+                errors.append(f"reference audio '{token}' is not available")
+
+        return ref_images, ref_videos, ref_audios, "; ".join(errors)
+
+    async def _dispatch_video_action(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        is_direct_trigger: bool,
+        trigger_msg_id: int,
+        trigger_entry: Optional[Dict[str, Any]],
+        photo_entry: Optional[Dict[str, Any]],
+        video_spec: Dict[str, Any],
+        reply_text: Optional[str],
+    ) -> Optional[str]:
+        """Resolves video references, generates/edits the clip, and dispatches it to Telegram."""
+        prompt = video_spec.get("prompt", "")
+        caption = video_spec.get("caption") or reply_text or ""
+        source = video_spec.get("source", "new")
+        mode = self._normalize_media_mode(video_spec.get("mode", "generate"))
+        duration = video_spec.get("duration")
+        ratio = video_spec.get("ratio")
+        safety_identifier = ""
+        if trigger_entry:
+            requester_id = trigger_entry.get("from_user_id")
+            if isinstance(requester_id, (int, str)):
+                requester_text = str(requester_id).strip()
+                if requester_text and requester_text != "0":
+                    safety_identifier = requester_text
+
+        ref_images, ref_videos, ref_audios, source_error = await self._resolve_video_references(
+            video_spec, mode, photo_entry, trigger_entry, context
+        )
+        if not source_error and mode == "modify" and not ref_videos:
+            logger.warning(
+                "Video modify action has no video input; generating a new video from references"
+            )
+            mode = "generate"
+        if source_error:
+            logger.warning(
+                "Skipping video action: %s (mode=%s, source=%s, prompt=%s)",
+                source_error, mode, source, prompt[:60],
+            )
+            lang = self.state.get_language().lower()
+            if "hungarian" in lang or "magyar" in lang:
+                return (
+                    "Nem találom a videót vagy a hivatkozott médiát — "
+                    "válaszolj rá vagy küldd el újra. 🎥"
+                )
+            return (
+                "I couldn't find the video or referenced media — "
+                "reply to it or send it again. 🎥"
+            )
+
+        await self._send_generation_status(
+            context=context,
+            chat_id=chat_id,
+            trigger_msg_id=trigger_msg_id,
+            is_direct_trigger=is_direct_trigger,
+            status_text=str(video_spec.get("status") or ""),
+            kind="video",
+        )
+
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+        except Exception:
+            pass
+
+        try:
+            logger.info(
+                "Generating/modifying video with model '%s' (mode=%s, source=%s, duration=%s, "
+                "ratio=%s, refs=%d/%d/%d, prompt=%s)",
+                self.params.model_video_name,
+                mode,
+                source,
+                duration,
+                ratio,
+                len(ref_images),
+                len(ref_videos),
+                len(ref_audios),
+                prompt[:60],
+            )
+            gen_bytes = await self.llm.generate_video(
+                prompt=prompt,
+                duration=duration,
+                ratio=ratio,
+                mode=mode,
+                reference_images=ref_images or None,
+                reference_videos=ref_videos or None,
+                reference_audios=ref_audios or None,
+                safety_identifier=safety_identifier or None,
+            )
+            try:
+                sent_video = await context.bot.send_video(
+                    chat_id=chat_id,
+                    video=gen_bytes,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    supports_streaming=True,
+                )
+            except Exception:
+                sent_video = await context.bot.send_video(
+                    chat_id=chat_id,
+                    video=gen_bytes,
+                    caption=caption,
+                    supports_streaming=True,
+                )
+            now_str = self.state.get_current_time_str()
+            sent_video_id = sent_video.message_id
+            self._cache_media_bytes("video", sent_video_id, gen_bytes)
+            video_obj = getattr(sent_video, "video", None)
+            file_id = getattr(video_obj, "file_id", None) if video_obj is not None else None
+            if not isinstance(file_id, str) or not file_id.strip():
+                file_id = None
+            reply_info = f" | Reply to msg ID: {trigger_msg_id}" if is_direct_trigger else ""
+            self._log_debug_group_msg(
+                "OUTGOING",
+                f"Chat ID: {chat_id} | Message ID: {sent_video_id}{reply_info}\n"
+                f"Type: Generated Video\nCaption: {caption}\nPrompt: {prompt}\n"
+                f"Duration: {duration}s | Ratio: {ratio}",
+            )
+            video_entry = {
+                "id": sent_video_id,
+                "from_user_id": context.bot.id,
+                "from_user_name": context.bot.first_name or "Pletykas",
+                "timestamp_epoch": time.time(),
+                "timestamp_str": now_str,
+                "reply_to_msg_id": trigger_msg_id if is_direct_trigger else None,
+                "reply_to_user_name": None,
+                "text": f"[Generated Video: {prompt}] {caption}".strip(),
+                "media_type": "video",
+                "media_b64": None,
+                "media_file_id": file_id,
+            }
+            self.state.append_chat_message(video_entry)
+            self.state.append_memory_message(video_entry)
+            return None
+        except VideoSafetyBlockedError as e:
+            logger.warning("Video generation blocked by the provider's safety filter: %s", e)
+            lang = self.state.get_language().lower()
+            if "hungarian" in lang or "magyar" in lang:
+                return (
+                    "Ezt a videót a szűrő elkaszálta, mert sérti a szabályzatot — "
+                    "próbáld finomabban megfogalmazni, és újra megpróbálom. 🚫🎥"
+                )
+            return (
+                "The safety filter blocked this video because it violates policy — "
+                "try rewording it and I'll try again. 🚫🎥"
+            )
+        except Exception as e:
+            logger.error("Failed to generate or send video: %s", e)
+            detail = self._format_generation_error_detail(e)
+            lang = self.state.get_language().lower()
+            if "hungarian" in lang or "magyar" in lang:
+                return f"Nem sikerült legenerálni a videót: {detail} 🎥❌"
+            return f"I couldn't generate the video: {detail} 🎥❌"
 
     def _cached_photo_entry(self, message_id: Any) -> Optional[Dict[str, Any]]:
         """Returns the cached replied-to photo entry for this Telegram message ID, if any."""
@@ -1664,6 +2308,46 @@ class BotHandlers:
 
         return None, ""
 
+    def _image_action_targets_video(
+        self,
+        image_spec: Dict[str, Any],
+        trigger_entry: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Detects model drift where a video edit was emitted as <GENERATE_IMAGE>.
+
+        If the action is a modify whose explicit Source ID or reply target is video
+        media, it must be routed to the video pipeline instead of failing as a photo edit.
+        """
+        mode = self._normalize_image_mode(image_spec.get("mode", "generate"))
+        if mode != "modify":
+            return False
+        source = str(image_spec.get("source") or "").strip()
+        source_key = source.lower()
+        if source_key.isdigit():
+            entry = self._find_media_by_id(source)
+            return self._entry_media_kind(entry) == "video"
+        if source_key == "reply":
+            if trigger_entry:
+                trigger_kind = self._entry_media_kind(trigger_entry)
+                if trigger_kind == "video" and self._entry_has_media(trigger_entry, "video"):
+                    return True
+                target_id = trigger_entry.get("reply_to_msg_id")
+                if target_id:
+                    entry = self._find_media_in_reply_chain(target_id)
+                    if self._entry_media_kind(entry) == "video":
+                        return True
+            return False
+        if source_key in ("", "new") and trigger_entry:
+            trigger_kind = self._entry_media_kind(trigger_entry)
+            if trigger_kind == "video" and self._entry_has_media(trigger_entry, "video"):
+                return True
+            target_id = trigger_entry.get("reply_to_msg_id")
+            if target_id:
+                entry = self._find_media_in_reply_chain(target_id)
+                if self._entry_media_kind(entry) == "video":
+                    return True
+        return False
+
     async def _execute_evaluation(
         self,
         context: ContextTypes.DEFAULT_TYPE,
@@ -1706,18 +2390,18 @@ class BotHandlers:
 
             reply_text: Optional[str] = None
             reaction: Optional[Tuple[str, Optional[int]]] = None
-            image_spec: Optional[Dict[str, str]] = None
+            image_spec: Optional[Dict[str, Any]] = None
             img_desc = ""
             schedule_spec: Optional[Dict[str, Any]] = None
 
             async def _invoke_llm() -> Tuple[
                 Optional[str],
                 Optional[Tuple[str, Optional[int]]],
-                Optional[Dict[str, str]],
+                Optional[Dict[str, Any]],
                 str,
                 Optional[Dict[str, Any]],
             ]:
-                """Runs the evaluation model call; returns (text, reaction, image_spec, img_desc, schedule_spec)."""
+                """Runs the evaluation model call; returns (text, reaction, media_spec, img_desc, schedule_spec)."""
                 if photo_entry:
                     # Multimodal evaluation via Vision Model
                     photo_bytes = base64.b64decode(photo_entry["media_b64"])
@@ -1850,8 +2534,39 @@ class BotHandlers:
                             logger.info("Chat does not accept reaction %s on message %d: %s", resolved_emoji, target, e)
                         else:
                             logger.warning("Failed to set reaction %s on message %d: %s", resolved_emoji, target, e)
+            # 2. Video Generation & Modification Action
+            if image_spec and image_spec.get("type") == "video":
+                reply_text = await self._dispatch_video_action(
+                    context=context,
+                    chat_id=chat_id,
+                    is_direct_trigger=is_direct_trigger,
+                    trigger_msg_id=trigger_msg_id,
+                    trigger_entry=trigger_entry,
+                    photo_entry=photo_entry,
+                    video_spec=image_spec,
+                    reply_text=reply_text,
+                )
+            # 2b. Model drifted to <GENERATE_IMAGE> for a video edit: reroute to video.
+            elif image_spec and self._image_action_targets_video(image_spec, trigger_entry):
+                logger.warning(
+                    "Image action targets a video; rerouting to video modification (source=%s)",
+                    image_spec.get("source"),
+                )
+                video_spec = dict(image_spec)
+                video_spec["type"] = "video"
+                video_spec["mode"] = "modify"
+                reply_text = await self._dispatch_video_action(
+                    context=context,
+                    chat_id=chat_id,
+                    is_direct_trigger=is_direct_trigger,
+                    trigger_msg_id=trigger_msg_id,
+                    trigger_entry=trigger_entry,
+                    photo_entry=photo_entry,
+                    video_spec=video_spec,
+                    reply_text=reply_text,
+                )
             # 2. Image Generation & Modification Action
-            if image_spec:
+            elif image_spec:
                 prompt = image_spec.get("prompt", "")
                 caption = image_spec.get("caption") or reply_text or ""
                 source = image_spec.get("source", "new")
@@ -1868,18 +2583,25 @@ class BotHandlers:
                         "Skipping image action: %s (mode=%s, source=%s, prompt=%s)",
                         source_error, mode, source, prompt[:60],
                     )
-                    if is_direct_trigger:
-                        lang = self.state.get_language().lower()
-                        if "hungarian" in lang or "magyar" in lang:
-                            reply_text = (
-                                "Nem találom a szerkesztendő képet — válaszolj rá vagy küldd el újra. 🎨"
-                            )
-                        else:
-                            reply_text = (
-                                "I couldn't find the image you want me to edit — "
-                                "reply to it or send it again. 🎨"
-                            )
+                    lang = self.state.get_language().lower()
+                    if "hungarian" in lang or "magyar" in lang:
+                        reply_text = (
+                            "Nem találom a szerkesztendő képet — válaszolj rá vagy küldd el újra. 🎨"
+                        )
+                    else:
+                        reply_text = (
+                            "I couldn't find the image you want me to edit — "
+                            "reply to it or send it again. 🎨"
+                        )
                 else:
+                    await self._send_generation_status(
+                        context=context,
+                        chat_id=chat_id,
+                        trigger_msg_id=trigger_msg_id,
+                        is_direct_trigger=is_direct_trigger,
+                        status_text=str(image_spec.get("status") or ""),
+                        kind="image",
+                    )
                     # Suppress typing and send upload_photo action strictly while generating
                     try:
                         await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
@@ -1938,12 +2660,25 @@ class BotHandlers:
                         reply_text = None
                     except ImageSafetyBlockedError as e:
                         logger.warning("Image generation blocked by the provider's safety filter: %s", e)
-                        if is_direct_trigger:
-                            reply_text = "Ezt a képet a szűrő elkaszálta, mert sérti a szabályzatot — próbáld finomabban megfogalmazni, és újra megpróbálom. 🚫🎨"
+                        lang = self.state.get_language().lower()
+                        if "hungarian" in lang or "magyar" in lang:
+                            reply_text = (
+                                "Ezt a képet a szűrő elkaszálta, mert sérti a szabályzatot — "
+                                "próbáld finomabban megfogalmazni, és újra megpróbálom. 🚫🎨"
+                            )
+                        else:
+                            reply_text = (
+                                "The safety filter blocked this image because it violates policy — "
+                                "try rewording it and I'll try again. 🚫🎨"
+                            )
                     except Exception as e:
                         logger.error("Failed to generate or send image: %s", e)
-                        if is_direct_trigger:
-                            reply_text = "sorry, I couldn't generate the image... 🎨❌"
+                        detail = self._format_generation_error_detail(e)
+                        lang = self.state.get_language().lower()
+                        if "hungarian" in lang or "magyar" in lang:
+                            reply_text = f"Nem sikerült legenerálni a képet: {detail} 🎨❌"
+                        else:
+                            reply_text = f"I couldn't generate the image: {detail} 🎨❌"
 
             # 2.5. Memory Clearing & Forgetting Action
             forget_spec = None
@@ -2209,10 +2944,12 @@ class BotHandlers:
         # bounded chat history (Telegram includes it in the update of the reply).
         if not message.photo:
             await self._cache_replied_photo(context, message)
+        self._cache_replied_av(message)
 
         # Ingest media and text
         media_type = "none"
         media_b64: Optional[str] = None
+        media_file_id: Optional[str] = None
         user_text = message.text or message.caption or ""
 
         if message.photo:
@@ -2231,19 +2968,31 @@ class BotHandlers:
         elif message.voice:
             dur = message.voice.duration or 0
             user_text = f"[Voice message {dur}s] {message.caption or ''}".strip()
-            media_type = "placeholder"
+            media_type = "audio"
+            voice_file_id = getattr(message.voice, "file_id", None)
+            if isinstance(voice_file_id, str) and voice_file_id:
+                media_file_id = voice_file_id
         elif message.audio:
             fname = message.audio.file_name or "audio"
             user_text = f"[Audio: {fname}] {message.caption or ''}".strip()
-            media_type = "placeholder"
+            media_type = "audio"
+            audio_file_id = getattr(message.audio, "file_id", None)
+            if isinstance(audio_file_id, str) and audio_file_id:
+                media_file_id = audio_file_id
         elif message.video:
             dur = message.video.duration or 0
             user_text = f"[Video {dur}s] {message.caption or ''}".strip()
-            media_type = "placeholder"
+            media_type = "video"
+            video_file_id = getattr(message.video, "file_id", None)
+            if isinstance(video_file_id, str) and video_file_id:
+                media_file_id = video_file_id
         elif message.video_note:
             dur = message.video_note.duration or 0
             user_text = f"[Video note {dur}s]"
-            media_type = "placeholder"
+            media_type = "video"
+            note_file_id = getattr(message.video_note, "file_id", None)
+            if isinstance(note_file_id, str) and note_file_id:
+                media_file_id = note_file_id
         elif message.document:
             fname = message.document.file_name or "document"
             user_text = f"[Document: {fname}] {message.caption or ''}".strip()
@@ -2282,6 +3031,7 @@ class BotHandlers:
             "text": user_text,
             "media_type": media_type,
             "media_b64": media_b64,
+            "media_file_id": media_file_id,
         }
         self.state.append_chat_message(msg_entry)
         self.state.append_memory_message(msg_entry)

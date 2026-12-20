@@ -6,7 +6,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from PIL import Image
 import pytest
 
-from llm import LLMClient, ImageSafetyBlockedError, compress_image, sanitize_reply_text
+from llm import (
+    LLMClient,
+    ImageSafetyBlockedError,
+    VideoGenerationError,
+    VideoSafetyBlockedError,
+    compress_image,
+    sanitize_reply_text,
+)
 from params import Params
 from state import StateManager
 
@@ -316,6 +323,7 @@ def test_extract_generate_image():
 <GENERATE_IMAGE>
 Prompt: A neon cyberpunk kitten in Tokyo
 Caption: Look what I found!
+Status: Drawing the cyber kitten, one moment!
 Source: 1042
 Mode: modify
 </GENERATE_IMAGE>
@@ -328,6 +336,7 @@ Hope you like it!"""
     assert spec is not None
     assert spec["prompt"] == "A neon cyberpunk kitten in Tokyo"
     assert spec["caption"] == "Look what I found!"
+    assert spec["status"] == "Drawing the cyber kitten, one moment!"
     assert spec["source"] == "1042"
     assert spec["mode"] == "modify"
 
@@ -1752,6 +1761,341 @@ async def test_curate_forget_failure_returns_none():
             sender_name="Bob",
         )
         assert res is None
+
+
+def test_extract_generate_video():
+    p = Params()
+    p.model_video_duration = 6
+    p.model_video_ratio = "16:9"
+    client = LLMClient(p, StateManager("test.json"))
+
+    text = """Check this out!
+<GENERATE_VIDEO>
+Prompt: Edit @Video1 into a watercolor painting
+Caption: Itt a vizesfestés!
+Status: Festem a vizesfestést, egy pillanat!
+Source: 1042
+Mode: modify
+Duration: 12
+Ratio: 9:16
+Reference Images: 100, 200
+Reference Videos: reply
+Reference Audios: https://example.com/voice.mp3
+</GENERATE_VIDEO>
+Hope you like it!"""
+    cleaned, spec = client._extract_generate_video(text)
+    assert "Check this out!" in cleaned
+    assert "Hope you like it!" in cleaned
+    assert "<GENERATE_VIDEO>" not in cleaned
+    assert spec is not None
+    assert spec["type"] == "video"
+    assert spec["prompt"] == "Edit @Video1 into a watercolor painting"
+    assert spec["caption"] == "Itt a vizesfestés!"
+    assert spec["status"] == "Festem a vizesfestést, egy pillanat!"
+    assert spec["source"] == "1042"
+    assert spec["mode"] == "modify"
+    assert spec["duration"] == 12
+    assert spec["ratio"] == "9:16"
+    assert spec["reference_images"] == ["100", "200"]
+    assert spec["reference_videos"] == ["reply"]
+    assert spec["reference_audios"] == ["https://example.com/voice.mp3"]
+
+    # Defaults apply when omitted; invalid overrides fall back to defaults.
+    cleaned, spec = client._extract_generate_video(
+        "<GENERATE_VIDEO>\nPrompt: @Image1 surfing\nCaption: cap\n</GENERATE_VIDEO>"
+    )
+    assert cleaned == ""
+    assert spec["duration"] == 6
+    assert spec["ratio"] == "16:9"
+    assert spec["source"] == "new"
+    assert spec["mode"] == "generate"
+    assert spec["reference_images"] == []
+
+    _, spec = client._extract_generate_video(
+        "<GENERATE_VIDEO>\nPrompt: x\nDuration: 3\nRatio: 7:5\n</GENERATE_VIDEO>"
+    )
+    assert spec["duration"] == 4
+    assert spec["ratio"] == "16:9"
+
+    _, spec = client._extract_generate_video(
+        "<GENERATE_VIDEO>\nPrompt: x\nDuration: 99\nRatio: 9:16\n</GENERATE_VIDEO>"
+    )
+    assert spec["duration"] == 30
+    assert spec["ratio"] == "9:16"
+
+    # Transcript annotation dialect ([Generated Video: prompt] caption)
+    cleaned, spec = client._extract_generate_video("[Generated Video: A surfing cat] Szia!")
+    assert cleaned == ""
+    assert spec["type"] == "video"
+    assert spec["prompt"] == "A surfing cat"
+    assert spec["caption"] == "Szia!"
+    assert spec["source"] == "new" and spec["mode"] == "generate"
+
+
+def test_sanitize_reply_text_strips_generate_video_markup():
+    assert sanitize_reply_text("<GENERATE_VIDEO>\nPrompt: x\nCaption: y\n</GENERATE_VIDEO>") == ""
+    assert sanitize_reply_text("Szia! <GENERATE_VIDEO>\nPrompt: x") == "Szia!"
+    assert sanitize_reply_text("[Generated Video: A surfing cat] Szia!") == "Szia!"
+    assert sanitize_reply_text("[Video 12s] Szia!") == "Szia!"
+
+
+@pytest.mark.asyncio
+async def test_evaluate_and_reply_returns_video_spec():
+    p = Params()
+    p.model_name = "m"
+    p.model_api_base = "https://api.test/v1"
+    p.model_api_key = "k"
+    client = LLMClient(p, StateManager("test.json"))
+    raw = (
+        "Szia!\n<GENERATE_VIDEO>\nPrompt: A dancing robot\nCaption: Táncol a robot!\n"
+        "Source: new\nMode: generate\nDuration: 8\nRatio: 1:1\n</GENERATE_VIDEO>"
+    )
+    with patch.object(client, "_call_openai_compatible", AsyncMock(return_value=(raw, 10, 5))):
+        text, reaction, media_spec, sched_spec = await client.evaluate_and_reply(
+            system_prompt="sys",
+            memory_context="mem",
+            transcript="trans",
+            bot_username="pletykas_bot",
+            is_direct_trigger=False,
+            talkativeness=5,
+        )
+    assert text == "Szia!"
+    assert reaction is None
+    assert sched_spec is None
+    assert media_spec is not None
+    assert media_spec["type"] == "video"
+    assert media_spec["prompt"] == "A dancing robot"
+    assert media_spec["duration"] == 8
+    assert media_spec["ratio"] == "1:1"
+
+
+@pytest.mark.asyncio
+async def test_describe_and_reply_image_returns_video_spec():
+    p = Params()
+    p.model_name = "m"
+    client = LLMClient(p, StateManager("test.json"))
+    raw = (
+        "<IMAGE_DESCRIPTION>A red bicycle</IMAGE_DESCRIPTION>"
+        "<GENERATE_VIDEO>\nPrompt: Animate @Image1\nCaption: Mozog a bicikli!\n"
+        "Mode: generate\nSource: new\nReference Images: reply\n</GENERATE_VIDEO>"
+    )
+    with patch.object(client, "_call_vision_model", AsyncMock(return_value=(raw, 10, 5))):
+        text, reaction, media_spec, desc, sched_spec = await client.describe_and_reply_image(
+            system_prompt="sys",
+            memory_context="mem",
+            transcript="trans",
+            bot_username="pletykas_bot",
+            is_direct_trigger=False,
+            talkativeness=5,
+            image_bytes=b"fake",
+            caption="animate this",
+        )
+    assert text is None
+    assert media_spec is not None
+    assert media_spec["type"] == "video"
+    assert media_spec["reference_images"] == ["reply"]
+    assert desc == "A red bicycle"
+
+
+@pytest.mark.asyncio
+async def test_generate_video_submits_polls_and_downloads():
+    p = Params()
+    p.group_chat_id = -1001941958689
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-1"
+    content_url = "https://openrouter.ai/api/v1/videos/job-1/content?index=0"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-1", "polling_url": polling_url, "status": "pending"}),
+    )
+    poll_resp_1 = _video_response(200, json.dumps({"id": "job-1", "status": "in_progress"}))
+    poll_resp_2 = _video_response(
+        200,
+        json.dumps({
+            "id": "job-1",
+            "status": "completed",
+            "unsigned_urls": [content_url],
+            "urls": ["https://signed.example/secret-link"],
+        }),
+    )
+    content_resp = _video_response(200, data=b"mp4-bytes")
+    session = _video_session(submit_resp, [poll_resp_1, poll_resp_2], content_resp)
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()) as mock_sleep:
+        result = await client.generate_video("A cat surfing", safety_identifier="133687316")
+
+    assert result == b"mp4-bytes"
+    assert mock_sleep.await_count == 2
+
+    post_kwargs = session.post.call_args.kwargs
+    assert session.post.call_args.args[0] == "https://openrouter.ai/api/v1/videos"
+    assert post_kwargs["allow_redirects"] is False
+    payload = post_kwargs["json"]
+    assert payload == {
+        "model": "meta/muse-video-2",
+        "prompt": "A cat surfing",
+        "duration": 6,
+        "aspect_ratio": "16:9",
+        "resolution": "720p",
+        "task": "generate",
+        "safety_identifier": "133687316",
+        "user": "133687316",
+    }
+    headers = post_kwargs["headers"]
+    assert headers["Authorization"] == "Bearer or-key"
+    assert headers["HTTP-Referer"] == "https://github.com/nonoo/pletykas-telegram-bot/"
+    assert headers["X-OpenRouter-Title"] == "Pletykas"
+
+    get_calls = session.get.call_args_list
+    assert [c.args[0] for c in get_calls] == [polling_url, polling_url, content_url]
+    for call in get_calls:
+        assert call.kwargs["allow_redirects"] is False
+        assert call.kwargs["headers"]["Authorization"] == "Bearer or-key"
+
+    debug_text = client.state.debug_log.dump()
+    assert "VIDEO REQUEST: https://openrouter.ai/api/v1/videos" in debug_text
+    assert "signed.example" not in debug_text
+
+
+@pytest.mark.asyncio
+async def test_generate_video_overrides_and_reference_media():
+    p = Params()
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-2"
+    content_url = "https://openrouter.ai/api/v1/videos/job-2/content?index=0"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-2", "polling_url": polling_url, "status": "pending"}),
+    )
+    done_resp = _video_response(
+        200,
+        json.dumps({"id": "job-2", "status": "completed", "unsigned_urls": [content_url]}),
+    )
+    session = _video_session(submit_resp, [done_resp], _video_response(200, data=b"edited-mp4"))
+
+    image_bytes = _tiny_png("red")
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()), \
+         patch("llm.normalize_video_for_meta", AsyncMock(return_value=b"norm-video")) as mock_norm_v, \
+         patch("llm.normalize_audio_for_meta", AsyncMock(return_value=b"norm-audio")) as mock_norm_a:
+        result = await client.generate_video(
+            "Edit @Video1 with @Image1 and @Audio1",
+            duration=12,
+            ratio="9:16",
+            mode="modify",
+            reference_images=[image_bytes],
+            reference_videos=[b"raw-video"],
+            reference_audios=[b"raw-audio"],
+            safety_identifier="42",
+        )
+
+    assert result == b"edited-mp4"
+    mock_norm_v.assert_awaited_once_with(b"raw-video", "9:16")
+    mock_norm_a.assert_awaited_once_with(b"raw-audio")
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["duration"] == 12
+    assert payload["aspect_ratio"] == "9:16"
+    assert payload["task"] == "edit"
+    refs = payload["input_references"]
+    assert [r["type"] for r in refs] == ["image_url", "video_url", "audio_url"]
+    assert refs[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    video_b64 = refs[1]["video_url"]["url"].split(",", 1)[1]
+    audio_b64 = refs[2]["audio_url"]["url"].split(",", 1)[1]
+    assert base64.b64decode(video_b64) == b"norm-video"
+    assert base64.b64decode(audio_b64) == b"norm-audio"
+    assert payload["safety_identifier"] == "42"
+
+    debug_text = client.state.debug_log.dump()
+    assert "<data URL" in debug_text
+    assert video_b64 not in debug_text
+    assert audio_b64 not in debug_text
+
+
+@pytest.mark.asyncio
+async def test_generate_video_failed_job_maps_safety_block():
+    p = Params()
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-3"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-3", "polling_url": polling_url, "status": "pending"}),
+    )
+    failed_resp = _video_response(
+        200,
+        json.dumps({
+            "id": "job-3",
+            "status": "failed",
+            "error": "Generated video rejected by content moderation.",
+        }),
+    )
+    session = _video_session(submit_resp, [failed_resp])
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()):
+        with pytest.raises(VideoSafetyBlockedError):
+            await client.generate_video("bad prompt", safety_identifier="7")
+
+
+@pytest.mark.asyncio
+async def test_generate_video_rejects_unexpected_polling_host():
+    p = Params()
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    submit_resp = _video_response(
+        202,
+        json.dumps({
+            "id": "job-4",
+            "polling_url": "https://evil.example/api/v1/videos/job-4",
+            "status": "pending",
+        }),
+    )
+    session = _video_session(submit_resp, [])
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)):
+        with pytest.raises(VideoGenerationError):
+            await client.generate_video("test", safety_identifier="8")
+    session.get.assert_not_called()
+
+
+def _video_response(status, text="", data=b""):
+    return MagicMock(
+        status=status,
+        text=AsyncMock(return_value=text),
+        read=AsyncMock(return_value=data),
+    )
+
+
+def _video_ctx(resp):
+    return AsyncMock(
+        __aenter__=AsyncMock(return_value=resp),
+        __aexit__=AsyncMock(return_value=False),
+    )
+
+
+def _video_session(post_resp, poll_resps, content_resp=None):
+    session = MagicMock()
+    session.post = MagicMock(side_effect=lambda url, **kw: _video_ctx(post_resp))
+    gets = list(poll_resps)
+    if content_resp is not None:
+        gets.append(content_resp)
+    session.get = MagicMock(side_effect=lambda url, **kw: _video_ctx(gets.pop(0)))
+    return session
+
+
+def _tiny_png(color: str = "red") -> bytes:
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=color).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _embedding_resp(status, body):

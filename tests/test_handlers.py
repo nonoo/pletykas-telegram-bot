@@ -11,11 +11,12 @@ import pytest
 
 from deepmem import DeepMemoryIndex
 from handlers import BotHandlers, _compute_archive_candidates, is_repeated_message, normalize_message_text
-from llm import LLMClient, ImageSafetyBlockedError
+from llm import LLMClient, ImageSafetyBlockedError, VideoSafetyBlockedError
 from memory import MemoryManager
 from params import Params
 from state import StateManager
 from telegram import ReactionTypeEmoji
+from telegram.constants import ChatAction
 
 
 @pytest.fixture
@@ -1497,7 +1498,8 @@ async def test_execute_evaluation_annotation_dialect_posts_image(test_setup):
     assert mock_gen.call_args.kwargs["prompt"] == "A portrait of a middle-aged couple in a cozy, warmly lit living room."
     mock_bot.send_photo.assert_awaited_once()
     assert mock_bot.send_photo.call_args.kwargs["caption"] == "Tessék, Nonoo, itt vannak a szüleim! 😏"
-    mock_bot.send_message.assert_not_awaited()
+    mock_bot.send_message.assert_awaited_once()
+    assert "🎨" in mock_bot.send_message.call_args.kwargs["text"]
 
 
 @pytest.mark.asyncio
@@ -1762,7 +1764,7 @@ async def test_image_safety_block_replies_in_character(test_setup):
     mock_bot.send_photo.assert_not_awaited()
     mock_bot.send_message.assert_awaited()
     sent_text = mock_bot.send_message.call_args.kwargs["text"]
-    assert "szűrő" in sent_text
+    assert "szűrő" in sent_text or "safety filter" in sent_text
     assert "couldn't generate" not in sent_text
 
 
@@ -3579,6 +3581,669 @@ async def test_cmd_status_and_help_include_deep_surfaces(test_setup):
     assert "/deepmemories" in HELP_MESSAGE
     assert "/deepmemories load" in HELP_MESSAGE
     assert "/archive_age" in HELP_MESSAGE
+
+
+def _mock_download_file(data: bytes) -> MagicMock:
+    file_obj = MagicMock()
+
+    async def _download(buf):
+        buf.write(data)
+
+    file_obj.download_to_memory = AsyncMock(side_effect=_download)
+    return file_obj
+
+
+@pytest.mark.asyncio
+async def test_video_generate_dispatch_defaults_and_safety_identifier(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7001)
+    sent_video.video = MagicMock(file_id="sent-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 9001,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi csinalj egy videot egy szorfelo macskarol",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "A cat surfing",
+        "caption": "Itt a videó!",
+        "status": "Dolgozom a videón, egy pillanat!",
+        "source": "new",
+        "mode": "generate",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    eval_result = (None, None, video_spec, None)
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=eval_result)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"mp4-bytes")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=9001
+        )
+
+    mock_gen.assert_awaited_once()
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["prompt"] == "A cat surfing"
+    assert gen_kwargs["duration"] == 6
+    assert gen_kwargs["ratio"] == "16:9"
+    assert gen_kwargs["mode"] == "generate"
+    assert gen_kwargs["reference_images"] is None
+    assert gen_kwargs["reference_videos"] is None
+    assert gen_kwargs["reference_audios"] is None
+    assert gen_kwargs["safety_identifier"] == "133687316"
+    mock_bot.send_chat_action.assert_awaited_with(
+        chat_id=p.group_chat_id, action=ChatAction.UPLOAD_VIDEO
+    )
+    mock_bot.send_video.assert_awaited_once()
+    sent_kwargs = mock_bot.send_video.call_args.kwargs
+    assert sent_kwargs["video"] == b"mp4-bytes"
+    assert sent_kwargs["caption"] == "Itt a videó!"
+    assert sent_kwargs["supports_streaming"] is True
+    mock_bot.send_message.assert_awaited_once()
+    assert mock_bot.send_message.call_args.kwargs["text"] == "Dolgozom a videón, egy pillanat!"
+
+    history_entry = s.get_chat_history()[-1]
+    assert history_entry["media_type"] == "video"
+    assert history_entry["media_file_id"] == "sent-video-file"
+    assert history_entry["text"] == "[Generated Video: A cat surfing] Itt a videó!"
+
+
+@pytest.mark.asyncio
+async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7010)
+    sent_video.video = MagicMock(file_id="edited-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_bot.get_file = AsyncMock(return_value=_mock_download_file(b"source-video-bytes"))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 8001,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 5s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "vid-source-file",
+    })
+    s.append_chat_message({
+        "id": 8002,
+        "from_user_id": 55,
+        "from_user_name": "Alice",
+        "text": "pletyi szerkeszd ezt a videot vizesfestes stilusba",
+        "media_type": "none",
+        "reply_to_msg_id": 8001,
+        "reply_to_user_name": "Norbert",
+    })
+
+    video_spec = {
+        "type": "video",
+        "prompt": "Edit @Video1 into watercolor style",
+        "caption": "Kész a vizesfestés!",
+        "source": "reply",
+        "mode": "modify",
+        "duration": 10,
+        "ratio": "9:16",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8002
+        )
+
+    mock_bot.get_file.assert_awaited_once_with("vid-source-file")
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["mode"] == "modify"
+    assert gen_kwargs["duration"] == 10
+    assert gen_kwargs["ratio"] == "9:16"
+    assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
+    assert gen_kwargs["safety_identifier"] == "55"
+    mock_bot.send_video.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7015)
+    sent_video.video = MagicMock(file_id="rerouted-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_bot.get_file = AsyncMock(return_value=_mock_download_file(b"source-video-bytes"))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 8101,
+        "from_user_id": 9999,
+        "from_user_name": "Pletykas",
+        "text": "[Generated Video: A stone computer] Itt a videó!",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "generated-video-file",
+    })
+    s.append_chat_message({
+        "id": 8102,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi szerkeszd ugy at, hogy megmaradjon a szamitogep alakja",
+        "media_type": "none",
+        "reply_to_msg_id": 8101,
+        "reply_to_user_name": "Pletykas",
+    })
+    image_spec = {
+        "prompt": "Edit @Video1 so the computer keeps its shape",
+        "caption": "Kész, megtartja a formáját.",
+        "source": "8101",
+        "mode": "modify",
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, image_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen, \
+         patch.object(llm, "generate_image", AsyncMock()) as mock_image_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8102
+        )
+
+    mock_image_gen.assert_not_awaited()
+    mock_gen.assert_awaited_once()
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["mode"] == "modify"
+    assert gen_kwargs["prompt"] == "Edit @Video1 so the computer keeps its shape"
+    assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
+    assert gen_kwargs["safety_identifier"] == "133687316"
+    mock_bot.send_video.assert_awaited_once()
+    mock_bot.send_message.assert_awaited_once()
+    assert "🎥" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_video_generation_resolves_image_video_audio_references(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7020)
+    sent_video.video = MagicMock(file_id="ref-video-result")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_bot.get_file = AsyncMock(
+        side_effect=lambda fid: _mock_download_file(
+            b"video-ref-bytes" if fid == "vref-file" else b"audio-ref-bytes"
+        )
+    )
+    mock_context = MagicMock(bot=mock_bot)
+    photo_bytes = _tiny_png("red")
+
+    s.append_chat_message(_photo_history_entry(100, "red", "[Photo: a red cat]"))
+    s.append_chat_message({
+        "id": 200,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 5s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "vref-file",
+    })
+    s.append_chat_message({
+        "id": 300,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Voice message 2s]",
+        "media_type": "audio",
+        "media_b64": None,
+        "media_file_id": "aref-file",
+    })
+    s.append_chat_message({
+        "id": 400,
+        "from_user_id": 77,
+        "from_user_name": "Bob",
+        "text": "pletyi csinalj videot a macska, a video es a hang felhasznalasaval",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "Use @Image1 and @Video1 with the voice from @Audio1",
+        "caption": "Minden benne van!",
+        "source": "new",
+        "mode": "generate",
+        "duration": 10,
+        "ratio": "1:1",
+        "reference_images": ["100"],
+        "reference_videos": ["200"],
+        "reference_audios": ["300"],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"generated-video")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=400
+        )
+
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["reference_images"] == [photo_bytes]
+    assert gen_kwargs["reference_videos"] == [b"video-ref-bytes"]
+    assert gen_kwargs["reference_audios"] == [b"audio-ref-bytes"]
+    assert gen_kwargs["duration"] == 10
+    assert gen_kwargs["ratio"] == "1:1"
+    assert gen_kwargs["safety_identifier"] == "77"
+    assert [call.args[0] for call in mock_bot.get_file.call_args_list] == ["vref-file", "aref-file"]
+
+
+@pytest.mark.asyncio
+async def test_video_direct_photo_animation_uses_reply_reference_image(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7030)
+    sent_video.video = MagicMock(file_id="animated-photo-video")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_context = MagicMock(bot=mock_bot)
+    photo_bytes = _tiny_png("blue")
+
+    s.append_chat_message({
+        "id": 500,
+        "from_user_id": 88,
+        "from_user_name": "Alice",
+        "text": "[Photo] @pletykas_bot animate this",
+        "media_type": "photo",
+        "media_b64": base64.b64encode(photo_bytes).decode("utf-8"),
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "Animate @Image1",
+        "caption": "Mozog a kép!",
+        "source": "new",
+        "mode": "generate",
+        "duration": 8,
+        "ratio": "16:9",
+        "reference_images": ["reply"],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(
+            llm,
+            "describe_and_reply_image",
+            AsyncMock(return_value=(None, None, video_spec, "A blue square", None)),
+        ) as mock_vision, \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"animated-bytes")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=500
+        )
+
+    mock_vision.assert_awaited_once()
+    assert mock_gen.call_args.kwargs["reference_images"] == [photo_bytes]
+    assert mock_gen.call_args.kwargs["safety_identifier"] == "88"
+    mock_bot.send_video.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_photo_animation_modify_drift_generates_from_photo(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7035)
+    sent_video.video = MagicMock(file_id="photo-to-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_context = MagicMock(bot=mock_bot)
+    photo_bytes = _tiny_png("green")
+
+    s.append_chat_message(_photo_history_entry(510, "green", "[Photo: a green house]"))
+    s.append_chat_message({
+        "id": 511,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi csinalj a kepbol egy 4 seces videot",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "Animate @Image1",
+        "caption": "Mozog a kép!",
+        "source": "510",
+        "mode": "modify",
+        "duration": 4,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"animated-bytes")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=511
+        )
+
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["mode"] == "generate"
+    assert gen_kwargs["reference_images"] == [photo_bytes]
+    assert gen_kwargs["reference_videos"] is None
+    assert gen_kwargs["safety_identifier"] == "133687316"
+    mock_bot.send_video.assert_awaited_once()
+    mock_bot.send_message.assert_awaited_once()
+    assert "🎥" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_video_modify_without_source_skips_generation(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.send_video = AsyncMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7041))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 600,
+        "from_user_id": 99,
+        "from_user_name": "Bob",
+        "text": "pletyi szerkeszd a videot",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "Make it anime",
+        "caption": "",
+        "source": "new",
+        "mode": "modify",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock()) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=600
+        )
+
+    mock_gen.assert_not_awaited()
+    mock_bot.send_video.assert_not_awaited()
+    mock_bot.send_chat_action.assert_not_awaited()
+    mock_bot.send_message.assert_awaited_once()
+    assert "couldn't find the video" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_image_generation_failure_reports_sanitized_error_for_passive_trigger(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.send_photo = AsyncMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7501))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 9101,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "generalj egy kepet egy kamionosrol",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    image_spec = {
+        "prompt": "A truck driver",
+        "caption": "Itt a kamionos!",
+        "status": "Megy a generálás, egy pillanat!",
+        "source": "new",
+        "mode": "generate",
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, image_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(
+             llm,
+             "generate_image",
+             AsyncMock(side_effect=RuntimeError("API key invalid: sk-secret123456")),
+         ):
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=False, trigger_msg_id=9101
+        )
+
+    mock_bot.send_photo.assert_not_awaited()
+    assert mock_bot.send_message.await_count == 2
+    assert mock_bot.send_message.await_args_list[0].kwargs["text"] == "Megy a generálás, egy pillanat!"
+    error_kwargs = mock_bot.send_message.await_args_list[1].kwargs
+    assert error_kwargs["reply_to_message_id"] is None
+    error_text = error_kwargs["text"]
+    assert "API key invalid" in error_text
+    assert "sk-secret123456" not in error_text
+    assert "<redacted>" in error_text
+
+
+@pytest.mark.asyncio
+async def test_video_generation_failure_reports_error_for_passive_trigger(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.send_video = AsyncMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7502))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 9201,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "generalj videot egy kamionosrol",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "A truck driver",
+        "caption": "Itt a videó!",
+        "status": "Megy a videó, egy pillanat!",
+        "source": "new",
+        "mode": "generate",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(
+             llm,
+             "generate_video",
+             AsyncMock(side_effect=RuntimeError("video backend exploded")),
+         ):
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=False, trigger_msg_id=9201
+        )
+
+    mock_bot.send_video.assert_not_awaited()
+    assert mock_bot.send_message.await_count == 2
+    assert mock_bot.send_message.await_args_list[0].kwargs["text"] == "Megy a videó, egy pillanat!"
+    error_kwargs = mock_bot.send_message.await_args_list[1].kwargs
+    assert error_kwargs["reply_to_message_id"] is None
+    assert "video backend exploded" in error_kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_video_safety_block_replies_in_character(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.send_video = AsyncMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7051))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 700,
+        "from_user_id": 99,
+        "from_user_name": "Bob",
+        "text": "pletyi csinalj videot",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "Unsafe content",
+        "caption": "",
+        "source": "new",
+        "mode": "generate",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(
+             llm,
+             "generate_video",
+             AsyncMock(side_effect=VideoSafetyBlockedError("content_policy_violation")),
+         ):
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=700
+        )
+
+    mock_bot.send_video.assert_not_awaited()
+    assert mock_bot.send_message.await_count == 2
+    assert "🎥" in mock_bot.send_message.await_args_list[0].kwargs["text"]
+    assert "safety filter" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_setup):
+    p, s, m, llm, handlers = test_setup
+    s.set_spontaneous_settings(enabled=False)
+
+    reply_target = MagicMock()
+    reply_target.message_id = 66814
+    reply_target.photo = []
+    reply_target.video = MagicMock(file_id="replied-video-file", duration=5)
+    reply_target.video_note = None
+    reply_target.voice = None
+    reply_target.audio = None
+    reply_target.from_user.full_name = "Norbert"
+    reply_target.text = None
+
+    reply_msg = MagicMock()
+    reply_msg.message_id = 66815
+    reply_msg.from_user.id = 133687316
+    reply_msg.from_user.full_name = "Norbert"
+    reply_msg.text = "pletyi szerkeszd ezt a videot"
+    reply_msg.caption = None
+    reply_msg.photo = []
+    reply_msg.voice = None
+    reply_msg.audio = None
+    reply_msg.video = None
+    reply_msg.video_note = None
+    reply_msg.document = None
+    reply_msg.sticker = None
+    reply_msg.animation = None
+    reply_msg.reply_to_message = reply_target
+    reply_msg.entities = []
+    reply_msg.caption_entities = []
+    reply_msg.migrate_to_chat_id = None
+    reply_msg.date = None
+
+    mock_chat = MagicMock(id=p.group_chat_id, type="supergroup")
+    update_reply = MagicMock(effective_chat=mock_chat, effective_message=reply_msg, effective_user=reply_msg.from_user)
+    mock_context = MagicMock()
+    mock_context.bot.id = 9999
+    mock_context.bot.username = "pletykas_bot"
+    mock_context.bot.first_name = "Pletykas"
+    mock_context.job_queue = None
+
+    with patch.object(handlers, "_execute_evaluation", AsyncMock()):
+        await handlers.on_message(update_reply, mock_context)
+        await asyncio.sleep(0)
+
+    cached = handlers._reply_av_cache.get("66814")
+    assert cached is not None
+    assert cached["media_type"] == "video"
+    assert cached["media_file_id"] == "replied-video-file"
+    assert handlers._find_media_in_reply_chain(66814) == cached
+
+    video_msg = MagicMock()
+    video_msg.message_id = 66820
+    video_msg.from_user.id = 42
+    video_msg.from_user.full_name = "Alice"
+    video_msg.text = None
+    video_msg.caption = "@pletykas_bot make this anime"
+    video_msg.photo = []
+    video_msg.voice = None
+    video_msg.audio = None
+    video_msg.video = MagicMock(file_id="incoming-video-file", duration=4)
+    video_msg.video_note = None
+    video_msg.document = None
+    video_msg.sticker = None
+    video_msg.animation = None
+    video_msg.reply_to_message = None
+    video_msg.entities = []
+    video_msg.caption_entities = []
+    video_msg.migrate_to_chat_id = None
+    video_msg.date = None
+    update_video = MagicMock(
+        effective_chat=mock_chat, effective_message=video_msg, effective_user=video_msg.from_user
+    )
+
+    voice_msg = MagicMock()
+    voice_msg.message_id = 66821
+    voice_msg.from_user.id = 42
+    voice_msg.from_user.full_name = "Alice"
+    voice_msg.text = None
+    voice_msg.caption = "@pletykas_bot use this voice"
+    voice_msg.photo = []
+    voice_msg.voice = MagicMock(file_id="incoming-voice-file", duration=3)
+    voice_msg.audio = None
+    voice_msg.video = None
+    voice_msg.video_note = None
+    voice_msg.document = None
+    voice_msg.sticker = None
+    voice_msg.animation = None
+    voice_msg.reply_to_message = None
+    voice_msg.entities = []
+    voice_msg.caption_entities = []
+    voice_msg.migrate_to_chat_id = None
+    voice_msg.date = None
+    update_voice = MagicMock(
+        effective_chat=mock_chat, effective_message=voice_msg, effective_user=voice_msg.from_user
+    )
+
+    with patch.object(handlers, "_execute_evaluation", AsyncMock()):
+        await handlers.on_message(update_video, mock_context)
+        await handlers.on_message(update_voice, mock_context)
+        await asyncio.sleep(0)
+
+    history = s.get_chat_history()
+    video_entry = next(item for item in history if item.get("id") == 66820)
+    assert video_entry["media_type"] == "video"
+    assert video_entry["media_file_id"] == "incoming-video-file"
+    assert video_entry["text"] == "[Video 4s] @pletykas_bot make this anime"
+    voice_entry = next(item for item in history if item.get("id") == 66821)
+    assert voice_entry["media_type"] == "audio"
+    assert voice_entry["media_file_id"] == "incoming-voice-file"
+    assert voice_entry["text"] == "[Voice message 3s] @pletykas_bot use this voice"
 
 
 def test_help_message_uses_only_supported_html_tags():
