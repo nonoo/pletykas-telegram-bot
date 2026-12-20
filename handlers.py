@@ -54,11 +54,10 @@ HELP_MESSAGE = """🤖 <b>Pletykas Admin Commands</b>
 /spontaneous_interval [min] [max] - Adjust random timer interval in hours (e.g. /spontaneous_interval 2 4)
 /spontaneous_now - Instantly trigger a spontaneous message or poll to the group
 /scheduled [list|cancel &lt;id&gt;] - View or cancel active scheduled replies and reminders
-<b>Prompt & Vision</b>
+<b>Prompt</b>
 /prompt - Upload system prompt text file as-is
 /prompt load - Expect a system prompt text file upload to validate and load
 /prompt reset - Reset to default persona prompt
-/image_large [on|off] - Toggle instant large model for image interpretation (ON: large instant, OFF: small model first)
 
 <b>Memory Management</b>
 /memories - Upload memories JSON file as-is
@@ -2394,7 +2393,6 @@ class BotHandlers:
         nicks = self.state.get_nicknames()
         nicks_str = ", ".join(nicks) if nicks else "None"
         tl_primary = self.params.model_thinking_level or "off (default)"
-        tl_large = self.params.effective_large_thinking_level or "off (default)"
         tl_image = self.params.effective_image_thinking_level or "minimal (default)"
 
         # Scheduled replies stats
@@ -2434,7 +2432,6 @@ class BotHandlers:
             f"• Talkativeness: <code>{self.state.get_talkativeness()}/10</code>\n"
             f"• Cooldown: <code>{self.state.get_cooldown_sec()}s</code>\n"
             f"• Nicknames: <code>{html.escape(nicks_str)}</code>\n"
-            f"• Image Vision Model: <code>{'Large Model (Instant)' if self.state.is_image_interpretation_large_model() else 'Small Model First'}</code>\n"
             f"• Debug Mode: <code>{debug_status}</code>\n"
             f"• Sleep Schedule: <code>{sleep_status}</code>\n"
             f"• Spontaneous Messages: <code>{spont_status}</code>\n"
@@ -2444,7 +2441,6 @@ class BotHandlers:
             f"• Deep vectors: <code>{deep_vec_count}</code>\n"
             f"• Models:\n"
             f"  - Primary: <code>{self.params.model_name}</code> (thinking: {tl_primary})\n"
-            f"  - Larger: <code>{self.params.model_large_name}</code> (thinking: {tl_large})\n"
             f"  - Image: <code>{self.params.model_image_name}</code> (size: {self.params.model_image_size}, thinking: {tl_image})\n"
             f"• Stats:\n"
             f"  - Uncurated Messages: {self.state.get_messages_since_last_curation()}/20"
@@ -2960,41 +2956,6 @@ class BotHandlers:
             parse_mode=ParseMode.HTML,
         )
 
-    async def cmd_image_large_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self._is_admin(update.effective_user.id if update.effective_user else None):
-            return
-        if update.effective_chat and update.effective_chat.type != "private":
-            return
-
-        args = context.args or []
-        if not args:
-            cur = "ON" if self.state.is_image_interpretation_large_model() else "OFF"
-            desc = "Large model is used instantly for all image interpretations." if cur == "ON" else "Small model is tried first for image interpretation (with automatic escalation)."
-            await update.effective_message.reply_text(
-                f"🖼 Large Model for Image Interpretation is currently: <b>{cur}</b>\n<i>({desc})</i>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-
-        mode = args[0].lower()
-        if mode == "on":
-            self.state.set_image_interpretation_large_model(True)
-            await update.effective_message.reply_text(
-                "✅ Large model for image interpretation turned <b>ON</b>. Images will be processed instantly with the large model.",
-                parse_mode=ParseMode.HTML,
-            )
-        elif mode == "off":
-            self.state.set_image_interpretation_large_model(False)
-            await update.effective_message.reply_text(
-                "✅ Large model for image interpretation turned <b>OFF</b>. Images will be interpreted using the small model first (with automatic escalation if needed).",
-                parse_mode=ParseMode.HTML,
-            )
-        else:
-            await update.effective_message.reply_text(
-                "❌ Usage: <code>/image_large [on|off]</code>",
-                parse_mode=ParseMode.HTML,
-            )
-
     async def _process_memory_upload_to_store(self, update: Update, context: ContextTypes.DEFAULT_TYPE, document: Any,
                                               store: MemoryManager, waiting_set: set, label: str) -> bool:
         """Shared upload core: validates a JSON document and replaces `store`'s contents. Returns True on success."""
@@ -3228,7 +3189,6 @@ class BotHandlers:
         application.add_handler(CommandHandler("prompt", self.cmd_prompt))
         application.add_handler(CommandHandler("debug", self.cmd_debug))
         application.add_handler(CommandHandler("debuglog", self.cmd_debuglog))
-        application.add_handler(CommandHandler(["image_large", "image_large_model", "imagelarge"], self.cmd_image_large_model))
         application.add_handler(CommandHandler("memories", self.cmd_memories))
         application.add_handler(CommandHandler("deepmemories", self.cmd_deepmemories))
         application.add_handler(CommandHandler("cancel", self.cmd_cancel))

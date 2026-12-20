@@ -506,7 +506,6 @@ async def test_describe_and_reply_image_no_reply_with_unclosed_description():
     """Regression: <NO_REPLY> + unclosed <IMAGE_DESCRIPTION> used to be dispatched verbatim."""
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 
@@ -535,7 +534,6 @@ async def test_describe_and_reply_image_ignores_duplicate_drifted_description():
     wrapped as <IMAGE:...></IMAGE>; the duplicate was dispatched to the group as plain text."""
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 
@@ -562,7 +560,6 @@ async def test_describe_and_reply_image_ignores_duplicate_drifted_description():
 async def test_describe_and_reply_image_no_reply_with_description_block():
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 
@@ -664,57 +661,6 @@ async def test_evaluate_and_reply_no_reply_behavior():
         assert sched_spec is None
 
 
-
-def test_check_incapable_retry():
-    p = Params()
-    s = StateManager("test.json")
-    client = LLMClient(p, s)
-
-    assert client._check_incapable_retry("<RETRY_WITH_LARGE_MODEL>")[0] is True
-    assert client._check_incapable_retry("<RETRY_WITH_LARGE_MODEL: needs vision>")[1] == "needs vision"
-    assert client._check_incapable_retry("<NEED_LARGE_MODEL>")[0] is True
-    assert client._check_incapable_retry("Sajnos nem tudok rákeresni az interneten a mai meccsre.")[0] is False
-    assert client._check_incapable_retry("I cannot search the web for real-time information.")[0] is False
-    assert client._check_incapable_retry("Szia, nagyon szép napunk van ma!")[0] is False
-    assert client._check_incapable_retry("<NO_REPLY>")[0] is False
-
-
-@pytest.mark.asyncio
-async def test_evaluate_and_reply_retries_with_large_model():
-    p = Params()
-    p.model_name = "fast-small-model"
-    p.model_api_base = "https://small.api.com"
-    p.model_api_key = "small-key"
-    p.model_large_name = "smart-large-model"
-    p.model_large_api_base = "https://large.api.com"
-    p.model_large_api_key = "large-key"
-    s = StateManager("test.json")
-    client = LLMClient(p, s)
-
-    call_count = 0
-
-    async def mock_call_openai(api_base, api_key, model_name, messages, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            assert model_name == "fast-small-model"
-            assert api_key == "small-key"
-            return "<RETRY_WITH_LARGE_MODEL: needs vision>", 10, 5
-        else:
-            assert model_name == "smart-large-model"
-            assert api_key == "large-key"
-            return "Here is the large model answer!", 50, 20
-
-    with patch.object(client, "_call_openai_compatible", AsyncMock(side_effect=mock_call_openai)):
-        text, reaction, img_spec, sched_spec = await client.evaluate_and_reply(
-            system_prompt="sys",
-            memory_context="mem",
-            transcript="Who won today?",
-            bot_username="pletykas_bot",
-            is_direct_trigger=True,
-        )
-        assert call_count == 2
-        assert text == "Here is the large model answer!"
 
 def test_extract_web_tools():
     p = Params()
@@ -893,79 +839,9 @@ async def test_evaluate_and_reply_fetches_multiple_requested_images():
 
 
 @pytest.mark.asyncio
-async def test_evaluate_and_reply_retries_with_large_model_and_chat_history_image():
-    import base64
-    p = Params()
-    p.model_name = "fast-small-model"
-    p.model_api_base = "https://small.api.com"
-    p.model_api_key = "small-key"
-    p.model_large_name = "smart-large-model"
-    p.model_large_api_base = "https://large.api.com"
-    p.model_large_api_key = "large-key"
-    s = StateManager("test.json")
-    client = LLMClient(p, s)
-
-    fake_b64 = base64.b64encode(b"saved-history-image").decode("utf-8")
-    s.append_chat_message({
-        "id": 50,
-        "text": "[Photo]",
-        "media_type": "photo",
-        "media_b64": fake_b64,
-    })
-
-    # Step 1: Small model says it needs image analysis
-    async def mock_call_openai(api_base, api_key, model_name, messages, **kwargs):
-        return "<RETRY_WITH_LARGE_MODEL:image_analysis>", 10, 5
-
-    # Step 2: Large model is called via _call_vision_model with the retrieved image
-    with patch.object(client, "_call_openai_compatible", AsyncMock(side_effect=mock_call_openai)), patch.object(
-        client, "_call_vision_model", AsyncMock(return_value=("Két fekete cica van a képen!", 50, 10))
-    ) as mock_vision:
-        text, reaction, img_spec, sched_spec = await client.evaluate_and_reply(
-            system_prompt="sys",
-            memory_context="mem",
-            transcript="szoval mi van a kepen?",
-            bot_username="pletykas_bot",
-            is_direct_trigger=True,
-        )
-        mock_vision.assert_awaited_once()
-        kwargs = mock_vision.call_args.kwargs
-        assert kwargs["model_name"] == "smart-large-model"
-        assert kwargs["image_bytes"] == b"saved-history-image"
-        assert text == "Két fekete cica van a képen!"
-
-@pytest.mark.asyncio
-async def test_describe_and_reply_image_large_model_default():
-    p = Params()
-    p.model_name = "small-model"
-    p.model_large_name = "large-model"
-    s = StateManager("test.json")
-    assert s.is_image_interpretation_large_model() is True
-    client = LLMClient(p, s)
-
-    with patch.object(client, "_call_vision_model", AsyncMock(return_value=("<IMAGE_DESCRIPTION>A cute puppy</IMAGE_DESCRIPTION>Look at this dog!", 50, 10))) as mock_vision:
-        text, reaction, img_spec, desc, sched_spec = await client.describe_and_reply_image(
-            system_prompt="sys",
-            memory_context="mem",
-            transcript="trans",
-            bot_username="pletykas_bot",
-            is_direct_trigger=True,
-            talkativeness=5,
-            image_bytes=b"fake-image-bytes",
-            caption="my dog",
-        )
-        mock_vision.assert_awaited_once()
-        # Large model is called directly
-        assert mock_vision.call_args.kwargs["model_name"] == "large-model"
-        assert text == "Look at this dog!"
-        assert desc == "A cute puppy"
-
-
-@pytest.mark.asyncio
 async def test_describe_and_reply_image_fetches_requested_previous_photo():
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 
@@ -1000,20 +876,16 @@ async def test_describe_and_reply_image_fetches_requested_previous_photo():
     assert desc == "A cat next to a dog"
 
 @pytest.mark.asyncio
-async def test_describe_and_reply_image_small_model_when_disabled():
+async def test_describe_and_reply_image_uses_primary_model():
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
-    s.set_image_interpretation_large_model(False)
     client = LLMClient(p, s)
 
     calls = []
     async def mock_vision_call(model_name, **kwargs):
         calls.append(model_name)
-        if model_name == "small-model":
-            return "<IMAGE_DESCRIPTION>Two cats on a tree</IMAGE_DESCRIPTION>Those cats are chilling!", 30, 5
-        return "<IMAGE_DESCRIPTION>Large model desc</IMAGE_DESCRIPTION>Large model text", 100, 20
+        return "<IMAGE_DESCRIPTION>Two cats on a tree</IMAGE_DESCRIPTION>Those cats are chilling!", 30, 5
 
     with patch.object(client, "_call_vision_model", AsyncMock(side_effect=mock_vision_call)):
         text, reaction, img_spec, desc, sched_spec = await client.describe_and_reply_image(
@@ -1031,42 +903,9 @@ async def test_describe_and_reply_image_small_model_when_disabled():
         assert desc == "Two cats on a tree"
 
 @pytest.mark.asyncio
-async def test_describe_and_reply_image_small_model_fallback_to_large():
-    p = Params()
-    p.model_name = "small-model"
-    p.model_large_name = "large-model"
-    s = StateManager("test.json")
-    s.set_image_interpretation_large_model(False)
-    client = LLMClient(p, s)
-
-    calls = []
-    async def mock_vision_call(model_name, **kwargs):
-        calls.append(model_name)
-        if model_name == "small-model":
-            # Small model returns retry tag or failure
-            return "<RETRY_WITH_LARGE_MODEL: needs high resolution vision>", 10, 5
-        return "<IMAGE_DESCRIPTION>High res details</IMAGE_DESCRIPTION>Identified with large model!", 100, 20
-
-    with patch.object(client, "_call_vision_model", AsyncMock(side_effect=mock_vision_call)):
-        text, reaction, img_spec, desc, sched_spec = await client.describe_and_reply_image(
-            system_prompt="sys",
-            memory_context="mem",
-            transcript="trans",
-            bot_username="pletykas_bot",
-            is_direct_trigger=True,
-            talkativeness=5,
-            image_bytes=b"fake-image-bytes",
-            caption="complex chart",
-        )
-        assert calls == ["small-model", "large-model"]
-        assert text == "Identified with large model!"
-        assert desc == "High res details"
-
-@pytest.mark.asyncio
 async def test_describe_and_reply_image_with_generate_image():
     p = Params()
     p.model_name = "small-model"
-    p.model_large_name = "large-model"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 
@@ -1136,14 +975,11 @@ Hope this helps!"""
 
 
 @pytest.mark.asyncio
-async def test_curate_memory_uses_small_model_200k_tokens():
+async def test_curate_memory_uses_primary_model_200k_tokens():
     p = Params()
     p.model_name = "fast-model"
     p.model_api_base = "https://fast.api.com"
     p.model_api_key = "fast-key"
-    p.model_large_name = "large-model"
-    p.model_large_api_base = "https://large.api.com"
-    p.model_large_api_key = "large-key"
     s = StateManager("test.json")
     client = LLMClient(p, s)
 

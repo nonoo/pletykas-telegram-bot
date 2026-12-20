@@ -35,7 +35,7 @@ _IMAGE_FETCH_TAG_RE = re.compile(r"<FETCH_IMAGE:\s*[^>]*>", re.IGNORECASE)
 IMAGE_FETCH_MAX_PER_TURN = 3
 
 # Decision tokens the model may emit next to other protocol blocks (e.g. <NO_REPLY> + <IMAGE_DESCRIPTION>).
-_DECISION_TAG_RE = re.compile(r"<(?:NO_REPLY|RETRY_WITH_LARGE_MODEL|NEED_LARGE_MODEL)(?::\s*[^>]*?)?>", re.IGNORECASE)
+_DECISION_TAG_RE = re.compile(r"<NO_REPLY(?::\s*[^>]*?)?>", re.IGNORECASE)
 
 # Visual description block. Tolerant of tag case/whitespace drift and of a missing closing tag
 # (then everything after the opening tag is the description), because models routinely drop it.
@@ -95,7 +95,7 @@ _LEFTOVER_BLOCK_RE = re.compile(
 
 
 def strip_decision_tags(text: str) -> Tuple[str, bool]:
-    """Removes decision tokens (<NO_REPLY>, retry tags) from text.
+    """Removes decision tokens (<NO_REPLY>) from text.
 
     Returns the cleaned text and whether a <NO_REPLY> token was present, so callers can tell
     "the model asked for silence" apart from "the model produced nothing".
@@ -1045,19 +1045,6 @@ class LLMClient:
         self._log_debug_payload("WEB TOOL RESULTS", block)
         return block
 
-    def _check_incapable_retry(self, response_text: str) -> Tuple[bool, str]:
-        """Detects explicit <RETRY_WITH_LARGE_MODEL> escalation requests."""
-        if not response_text:
-            return False, ""
-
-        m = re.search(r"<(?:RETRY_WITH_LARGE_MODEL|NEED_LARGE_MODEL)(?::\s*([^>]*))?>", response_text, re.IGNORECASE)
-        if m:
-            reason = m.group(1).strip() if m.group(1) else "tag requested large model"
-            return True, reason
-
-        return False, ""
-
-
     def _build_trigger_instruction(self, is_direct_trigger: bool, talkativeness: int) -> str:
         if is_direct_trigger:
             return "You are directly addressed or replied to in the chat. Provide your in-character response to the group now."
@@ -1184,15 +1171,7 @@ When you need current or external information (weather, news, sports, facts beyo
 Rules: output tool tags WITHOUT any other text in that turn; the tool results will be fed back to you and you then write your normal in-character reply incorporating them. If results are missing or useless, say so in character instead of inventing facts.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact tag names '<WEB_SEARCH:...>' and '<FETCH_URL:...>' verbatim. NEVER translate them."""
 
-        escalation_section = """[Capability Escalation]
-If you cannot fulfill the request because of your own model limits (for example you cannot interpret an attached image), output:
-<RETRY_WITH_LARGE_MODEL>
-or
-<RETRY_WITH_LARGE_MODEL:reason>
-Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FETCH_URL:...> tools above instead."""
-        escalation_rule = "\n- If you lack capabilities to answer (e.g. you cannot interpret an attached image), output '<RETRY_WITH_LARGE_MODEL>'."
-
-        output_rules = f"""[Output Rules]
+        output_rules = """[Output Rules]
 - You MUST select EXACTLY ONE primary action per turn: Output '<NO_REPLY>', OR output a single '<REACTION:emoji>', OR write a short text reply. DO NOT combine a text reply and an emoji reaction in the same response.
 - When scheduling or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
 - When clearing or updating memory via `<FORGET>`, you MUST provide an in-character text confirmation in addition to the `<FORGET>` block.
@@ -1200,7 +1179,7 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 - PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <FETCH_IMAGE:...>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Source:', 'Mode:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.
 - TRANSCRIPT ANNOTATION RULE: bracketed notes in the transcript such as '[Photo] …', '[Photo: …] …', '[Generated Image: …] …', '[Poll: …] …' or '[Voice message …] …' are system annotations describing media that was ALREADY sent. They are NOT a message format: NEVER write them in your reply. To send an image you MUST use the <GENERATE_IMAGE> block described above.
 - STRICT REACTION RULE: Do NOT use <REACTION:emoji> as a passive default. When talkativeness is low, '<NO_REPLY>' MUST be heavily preferred over reacting in 95% of cases. Only react if a message genuinely warrants a strong reaction.
-- To react with an emoji, include `<REACTION:emoji>` (e.g. `<REACTION:🔥>` or `<REACTION:🤣:1042>`). You MUST only use standard Telegram reaction emojis: 👍, 👎, ❤, 🔥, 🥰, 👏, 😁, 🤔, 🤯, 😱, 🤬, 😢, 🎉, 🤩, 🤮, 💩, 🙏, 👌, 🕊, 🤡, 🥱, 🥴, 😍, 🐳, 💯, 🤣, ⚡, 🏆, 💔, 🤨, 😐, 🍓, 🍾, 💋, 😈, 😴, 😭, 🤓, 👻, 👀, 🎃, 🙈, 😇, 😨, 🤝, 🤗, 🫡, 🤪, 🗿, 🆒, 💘, 🦄, 😘, 😎, 👾, 🤷, 😡. Note: Telegram does not support smirks (😏), winks (😉), or laughs (😂, 😄) as reactions; for cheeky/smug/flirty reactions use 😈, 😎, 💅, or 😘 instead.{escalation_rule}
+- To react with an emoji, include `<REACTION:emoji>` (e.g. `<REACTION:🔥>` or `<REACTION:🤣:1042>`). You MUST only use standard Telegram reaction emojis: 👍, 👎, ❤, 🔥, 🥰, 👏, 😁, 🤔, 🤯, 😱, 🤬, 😢, 🎉, 🤩, 🤮, 💩, 🙏, 👌, 🕊, 🤡, 🥱, 🥴, 😍, 🐳, 💯, 🤣, ⚡, 🏆, 💔, 🤨, 😐, 🍓, 🍾, 💋, 😈, 😴, 😭, 🤓, 👻, 👀, 🎃, 🙈, 😇, 😨, 🤝, 🤗, 🫡, 🤪, 🗿, 🆒, 💘, 🦄, 😘, 😎, 👾, 🤷, 😡. Note: Telegram does not support smirks (😏), winks (😉), or laughs (😂, 😄) as reactions; for cheeky/smug/flirty reactions use 😈, 😎, 💅, or 😘 instead.
 - If you do not want to intervene or say anything at all, output EXACTLY '<NO_REPLY>'.
 - Never explain your decision or output meta-commentary. Speak strictly in character."""
 
@@ -1214,8 +1193,6 @@ Do NOT use this tag for web information needs — use the <WEB_SEARCH:...> / <FE
 
 {poll_section}
 {tools_section}
-
-{escalation_section}
 
 {output_rules}"""
 
@@ -1316,16 +1293,13 @@ Timezone: {timezone_str}
         model_name = self.params.model_name
         api_key = self.params.model_api_key
         api_base = self.params.model_api_base
+        thinking_level = self.params.model_thinking_level
 
         raw_response = ""
         prompt_tokens = 0
         completion_tokens = 0
 
         async def _invoke_model(
-            m_name: str,
-            m_key: str,
-            m_base: str,
-            m_tl: str,
             prompt_text: str,
             images: Optional[List[bytes]] = None,
         ) -> Tuple[str, int, int]:
@@ -1333,95 +1307,50 @@ Timezone: {timezone_str}
             if img_list:
                 try:
                     return await self._call_vision_model(
-                        model_name=m_name,
-                        api_key=m_key,
-                        api_base=m_base,
-                        thinking_level=m_tl,
+                        model_name=model_name,
+                        api_key=api_key,
+                        api_base=api_base,
+                        thinking_level=thinking_level,
                         image_bytes=img_list[0],
                         extra_image_bytes=img_list[1:] or None,
                         system_prompt=system_prompt,
                         user_content_prompt=prompt_text,
                     )
                 except Exception as e:
-                    logger.warning("Vision call failed on model %s, falling back to text: %s", m_name, e)
+                    logger.warning("Vision call failed on model %s, falling back to text: %s", model_name, e)
 
-            if self._is_genai_model(m_name, m_base):
+            if self._is_genai_model(model_name, api_base):
                 return await self._call_genai(
-                    api_key=m_key,
-                    model_name=m_name,
+                    api_key=api_key,
+                    model_name=model_name,
                     contents=[prompt_text],
-                    system_instruction=f"{system_prompt}\n\n[Thinking Instruction]\n{self._get_thinking_instruction(m_tl)}",
-                    thinking_level=m_tl,
+                    system_instruction=f"{system_prompt}\n\n[Thinking Instruction]\n{self._get_thinking_instruction(thinking_level)}",
+                    thinking_level=thinking_level,
                 )
             else:
                 messages = [
-                    {"role": "system", "content": f"{system_prompt}\n\n[Thinking Instruction]\n{self._get_thinking_instruction(m_tl)}"},
+                    {"role": "system", "content": f"{system_prompt}\n\n[Thinking Instruction]\n{self._get_thinking_instruction(thinking_level)}"},
                     {"role": "user", "content": prompt_text},
                 ]
                 return await self._call_openai_compatible(
-                    api_base=m_base,
-                    api_key=m_key,
-                    model_name=m_name,
+                    api_base=api_base,
+                    api_key=api_key,
+                    model_name=model_name,
                     messages=messages,
-                    thinking_level=m_tl,
+                    thinking_level=thinking_level,
                     timeout_sec=CHAT_TIMEOUT_SEC,
                 )
 
-        # 1. Primary (small) model invocation
+        # 1. Model invocation
         primary_images = [image_bytes] if image_bytes else []
-        raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-            model_name, api_key, api_base, self.params.model_thinking_level, primary_prompt, primary_images
-        )
+        raw_response, prompt_tokens, completion_tokens = await _invoke_model(primary_prompt, primary_images)
 
-        # Tracks the model/prompt/images that produced the latest response (for the follow-up round)
-        active_model = (model_name, api_key, api_base, self.params.model_thinking_level)
+        # Tracks the prompt/images that produced the latest response (for the follow-up round)
         active_prompt = primary_prompt
         active_images = primary_images
         active_labels = ["current-turn image"] if primary_images else []
 
-        # 2. Check if primary model indicated incapability (e.g. cannot interpret image / needs large model)
-        needs_retry, retry_reason = self._check_incapable_retry(raw_response)
-        if needs_retry:
-            large_name = self.params.model_large_name or model_name
-            large_key = self.params.effective_large_api_key
-            large_base = self.params.effective_large_api_base
-            large_tl = self.params.effective_large_thinking_level
-            logger.info(
-                "Primary model (%s) indicated incapability (%s). Retrying with large model (%s)...",
-                model_name,
-                retry_reason,
-                large_name,
-            )
-            retry_images: List[bytes] = []
-            retry_labels: List[str] = []
-            if image_bytes:
-                retry_images = [image_bytes]
-                retry_labels = ["current-turn image"]
-            else:
-                reason_lower = (retry_reason or "").lower()
-                vision_keywords = ["image", "vision", "photo", "kép", "kep", "fotó", "foto"]
-                if any(kw in reason_lower for kw in vision_keywords):
-                    for item in reversed(self.state.get_chat_history()):
-                        if item.get("media_type") == "photo" and item.get("media_b64"):
-                            try:
-                                retry_images = [base64.b64decode(item["media_b64"])]
-                                retry_labels = [f"message ID {item.get('id')}"]
-                                logger.info("Retrieved recent photo from chat history (ID: %s) to pass to large model", item.get("id"))
-                                break
-                            except Exception as e:
-                                logger.warning("Failed to decode photo bytes from chat history: %s", e)
-
-            large_prompt = primary_prompt
-
-            raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-                large_name, large_key, large_base, large_tl, large_prompt, retry_images
-            )
-            active_model = (large_name, large_key, large_base, large_tl)
-            active_prompt = large_prompt
-            active_images = retry_images
-            active_labels = retry_labels
-
-        # 3. Tool round: execute <WEB_SEARCH:...>, <FETCH_URL:...>, and <FETCH_IMAGE:...> requests
+        # 2. Tool round: execute <WEB_SEARCH:...>, <FETCH_URL:...>, and <FETCH_IMAGE:...> requests
         _, tool_queries, tool_urls = self._extract_web_tools(raw_response)
         _, requested_ids = self._extract_image_requests(raw_response)
         if tool_queries or tool_urls or requested_ids:
@@ -1436,7 +1365,7 @@ Timezone: {timezone_str}
             )
             followup_images = active_images + [img for _, img in resolved_images]
             raw_response, prompt_tokens, completion_tokens = await _invoke_model(
-                *active_model, followup_prompt, followup_images
+                followup_prompt, followup_images
             )
             raw_response = _WEB_TOOL_TAG_RE.sub("", raw_response)
             raw_response = _IMAGE_FETCH_TAG_RE.sub("", raw_response)
@@ -1448,8 +1377,7 @@ Timezone: {timezone_str}
         cleaned_text, schedule_spec = self._extract_schedule(raw_trimmed)
         cleaned_text, image_spec = self._extract_generate_image(cleaned_text)
         cleaned_text, reaction = self._extract_reaction(cleaned_text)
-        # Strip decision/retry tokens left over next to other content: a stray "<NO_REPLY>" appended
-        # to a real reply, or one emitted by the large model during an escalation retry.
+        # Strip a stray "<NO_REPLY>" token left over next to other content (e.g. appended to a real reply).
         cleaned_text, saw_no_reply = strip_decision_tags(cleaned_text)
 
         if not cleaned_text:
@@ -1527,86 +1455,39 @@ Timezone: {timezone_str}
         image_id: Optional[str] = None,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, str]], str, Optional[Dict[str, Any]]]:
-        """Dispatches photo to Large Multimodal Model to generate a reply, reaction, image spec, visual description, and schedule spec."""
-        use_large = self.state.is_image_interpretation_large_model()
-        raw_response = ""
-        # Tracks the model/prompt/images that produced the latest response (for the follow-up round)
-        active_model: Optional[Tuple[str, str, str, str]] = None
-        active_prompt = ""
-        active_images = [image_bytes]
-        original_label = f"message ID {image_id}" if image_id else "current-turn image"
-        active_labels = [original_label]
+        """Dispatches photo to the primary multimodal model to generate a reply, reaction, image spec, visual description, and schedule spec."""
+        model_name = self.params.model_name
+        api_key = self.params.model_api_key
+        api_base = self.params.model_api_base
+        thinking_level = self.params.model_thinking_level
         static_instructions = self._build_static_instructions()
         trigger_instruction = self._build_trigger_instruction(is_direct_trigger, talkativeness)
+        # Resize image to a smaller dimension to optimize bandwidth/tokens
+        compressed_image = compress_image(image_bytes, max_dim=800, quality=80)
+        prompt = self._build_image_evaluation_prompt(
+            memory_context, transcript, caption, static_instructions, trigger_instruction
+        )
 
-        if not use_large:
-            # Setting disabled: try interpreting with the primary (small) model first
-            small_name = self.params.model_name
-            small_key = self.params.model_api_key
-            small_base = self.params.model_api_base
-            small_thinking = self.params.model_thinking_level
-            # Resize image to a smaller dimension to optimize bandwidth/tokens for the small model
-            small_image_bytes = compress_image(image_bytes, max_dim=800, quality=80)
-
-            small_prompt = self._build_image_evaluation_prompt(
-                memory_context, transcript, caption, static_instructions, trigger_instruction
-            )
-
-            try:
-                logger.info("Interpreting image using small model '%s'...", small_name)
-                resp_text, _, _ = await self._call_vision_model(
-                    model_name=small_name,
-                    api_key=small_key,
-                    api_base=small_base,
-                    thinking_level=small_thinking,
-                    image_bytes=small_image_bytes,
-                    system_prompt=system_prompt,
-                    user_content_prompt=small_prompt,
-                )
-                trimmed = resp_text.strip()
-                needs_retry, retry_reason = self._check_incapable_retry(trimmed)
-                if needs_retry:
-                    logger.info("Small model requested large model escalation for image interpretation: %s (%s)", trimmed[:80], retry_reason)
-                elif trimmed:
-                    raw_response = trimmed
-                    active_model = (small_name, small_key, small_base, small_thinking)
-                    active_prompt = small_prompt
-                    active_images = [small_image_bytes]
-                    active_labels = [original_label]
-                    logger.info("Small model successfully interpreted image.")
-            except Exception as e:
-                logger.warning("Small model image interpretation failed (%s). Falling back to large model...", e)
-
-        # If setting is enabled (use_large is True) or small model failed/requested escalation
-        if not raw_response:
-            large_name = self.params.model_large_name
-            large_key = self.params.effective_large_api_key
-            large_base = self.params.effective_large_api_base
-            large_thinking = self.params.effective_large_thinking_level
-            large_prompt = self._build_image_evaluation_prompt(
-                memory_context, transcript, caption, static_instructions, trigger_instruction
-            )
-
-            logger.info("Interpreting image using large model '%s'...", large_name)
-            resp_text, _, _ = await self._call_vision_model(
-                model_name=large_name,
-                api_key=large_key,
-                api_base=large_base,
-                thinking_level=large_thinking,
-                image_bytes=image_bytes,
-                system_prompt=system_prompt,
-                user_content_prompt=large_prompt,
-            )
-            raw_response = resp_text.strip()
-            active_model = (large_name, large_key, large_base, large_thinking)
-            active_prompt = large_prompt
-            active_images = [image_bytes]
-            active_labels = [original_label]
+        logger.info("Interpreting image using model '%s'...", model_name)
+        resp_text, _, _ = await self._call_vision_model(
+            model_name=model_name,
+            api_key=api_key,
+            api_base=api_base,
+            thinking_level=thinking_level,
+            image_bytes=compressed_image,
+            system_prompt=system_prompt,
+            user_content_prompt=prompt,
+        )
+        raw_response = resp_text.strip()
+        active_prompt = prompt
+        active_images = [compressed_image]
+        original_label = f"message ID {image_id}" if image_id else "current-turn image"
+        active_labels = [original_label]
 
         # Tool round: execute <WEB_SEARCH:...>, <FETCH_URL:...>, and <FETCH_IMAGE:...> requests
         _, tool_queries, tool_urls = self._extract_web_tools(raw_response)
         _, requested_ids = self._extract_image_requests(raw_response)
-        if active_model and (tool_queries or tool_urls or requested_ids):
+        if tool_queries or tool_urls or requested_ids:
             tool_results = (
                 await self._run_web_tools(tool_queries, tool_urls)
                 if (tool_queries or tool_urls)
@@ -1618,10 +1499,10 @@ Timezone: {timezone_str}
             )
             followup_images = active_images + [img for _, img in resolved_images]
             raw_response, _, _ = await self._call_vision_model(
-                model_name=active_model[0],
-                api_key=active_model[1],
-                api_base=active_model[2],
-                thinking_level=active_model[3],
+                model_name=model_name,
+                api_key=api_key,
+                api_base=api_base,
+                thinking_level=thinking_level,
                 image_bytes=followup_images[0],
                 extra_image_bytes=followup_images[1:] or None,
                 system_prompt=system_prompt,

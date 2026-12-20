@@ -235,39 +235,27 @@ def test_state_supergroup_migration():
         sm2 = StateManager(sf)
         sm2.load()
         assert sm2.get_group_chat_id() == -100999888
-def test_state_image_interpretation_large_model():
-    with tempfile.TemporaryDirectory() as td:
-        sf = os.path.join(td, "state.json")
-        sm = StateManager(sf)
-        sm.load()
-        # Enabled by default
-        assert sm.is_image_interpretation_large_model() is True
-
-        # Toggle off
-        sm.set_image_interpretation_large_model(False)
-        assert sm.is_image_interpretation_large_model() is False
-
-        # Reload from disk
-        sm2 = StateManager(sf)
-        sm2.load()
-        assert sm2.is_image_interpretation_large_model() is False
-
-        # Toggle back on
-        sm2.set_image_interpretation_large_model(True)
-        assert sm2.is_image_interpretation_large_model() is True
 
 
-def test_state_drops_legacy_search_keys():
+def test_state_drops_removed_legacy_keys():
     with tempfile.TemporaryDirectory() as td:
         sf = os.path.join(td, "state.json")
         with open(sf, "w", encoding="utf-8") as f:
-            json.dump({"version": 1, "search_grounding": True, "search_small_model": True, "debug": True}, f)
+            json.dump({
+                "version": 1,
+                "search_grounding": True,
+                "search_small_model": True,
+                "image_interpretation_large_model": False,
+                "debug": True,
+            }, f)
 
         sm = StateManager(sf)
         sm.load()
         assert "search_grounding" not in sm.data
         assert "search_small_model" not in sm.data
+        assert "image_interpretation_large_model" not in sm.data
         assert sm.is_debug_mode() is True
+
 
 def test_state_spontaneous_settings():
     with tempfile.TemporaryDirectory() as td:

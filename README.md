@@ -18,7 +18,6 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 - **Two-Tier Memory**: Aging facts are demoted to a deep store (`pletykas-deepmemory.json`); relevant deep entries are recalled automatically by embedding similarity and injected into the prompt only when they clear the relevance threshold.
 - **Quiet Hours & Chat Revival**: Optional sleep schedule (`/sleep`) and unprompted conversational revival with polls or banter (`/spontaneous`).
 - **Web Search & Page Fetch Tools**: Any model can search the web (`<WEB_SEARCH:query>`, executed against DuckDuckGo) and read pages (`<FETCH_URL:url>`); the bot runs the tags and feeds the results back in one follow-up round — provider-independent, with no search settings.
-- **Capability Escalation & Retry**: The fast primary model automatically escalates to the large model (`<RETRY_WITH_LARGE_MODEL>`) when a capability beyond its own reach is needed (e.g. image interpretation).
 - **Autonomous Scheduled Replies & Reminders**: The LLM can autonomously schedule one-shot or periodic reminders/checks (`<SCHEDULE:oneshot>`, `<SCHEDULE:periodic>`). Timers persist across restarts in `pletykas-sched.json` and are viewable/cancellable via `/scheduled`.
 - **Always-On Debug Log**: Raw LLM requests/responses and every incoming/outgoing group message are always captured into an in-memory log with timestamped `[DEBUG ...]` banners, capped at 1 MB by dropping the oldest lines. `/debug [on|off]` only adds stdout streaming; `/debuglog` downloads the log as `pletykas-debuglog.txt`.
 
@@ -26,8 +25,7 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 
 ## Architecture & Models
 
-- **Primary Conversational Model** (`MODEL_NAME`): Default `deepseek-flash` (or Google Gemini/Gemma models).
-- **Vision Model** (`MODEL_LARGE_NAME`): Default `gemini-flash-latest` for high-fidelity photo captioning and visual descriptions.
+- **Primary Conversational & Vision Model** (`MODEL_NAME`): Default `deepseek-flash` (or Google Gemini/Gemma models). Handles both text conversation and incoming photo interpretation, so it must support multimodal input when photos are used.
 - **Image Generation Model** (`MODEL_IMAGE_NAME`, `MODEL_IMAGE_SIZE`): Default `gemini-3.1-flash-lite-image` (or OpenAI DALL-E / compatible image endpoints), default size `1K`.
 - **Embedding Model** (`MODEL_EMBED_NAME`): OpenAI-compatible `/embeddings` route for deep-memory recall, default `google/gemini-embedding-2`. Falls back to the primary key/base unless `MODEL_EMBED_*` is set. Changing the model, `MODEL_EMBED_DIM`, or the effective base invalidates the sidecar vector cache, which is re-embedded automatically on startup.
 - **OpenRouter App Attribution**: Requests to `openrouter.ai` API bases (chat, vision, embeddings, images) carry `HTTP-Referer: https://github.com/nonoo/pletykas-telegram-bot/` and `X-OpenRouter-Title: Pletykas` headers, so usage appears under the app's name in OpenRouter logs and rankings. Non-OpenRouter endpoints never receive them; no settings.
@@ -53,11 +51,6 @@ MODEL_NAME="deepseek-flash"
 MODEL_API_KEY="your-deepseek-or-llm-api-key"
 MODEL_API_BASE="https://api.deepseek.com"
 MODEL_THINKING_LEVEL="" # Empty instructs model not to think (default); or minimal, low, medium, high, budget
-
-MODEL_LARGE_NAME="gemini-flash-latest"
-MODEL_LARGE_API_KEY="your-gemini-api-key"
-MODEL_LARGE_API_BASE=""
-MODEL_LARGE_THINKING_LEVEL=""
 
 MODEL_IMAGE_NAME="gemini-3.1-flash-lite-image"
 MODEL_IMAGE_API_KEY="your-gemini-api-key"
@@ -108,7 +101,6 @@ podman run -d --name pletykas-telegram-bot --env-file config.inc.sh pletykas-tel
 | `/spontaneous_now` | — | Instantly generates and dispatches a spontaneous message or poll to the group |
 | `/scheduled` | `[list\|cancel <id>]` | Views active scheduled reminders or cancels a specific timer by ID |
 | `/prompt` | `[load\|reset]` | Uploads system prompt file as-is, expects a text file upload to replace prompt, or resets to default |
-| `/image_large` | `[on\|off]` | Toggles large model for image interpretation (default: `ON` instant large model; `OFF` tries small model first) |
 | `/debug` | `[on\|off]` | Toggles additional debug streaming to stdout (capture into the in-memory debug log is always on) |
 | `/debuglog` | — | Downloads the in-memory debug log as a .txt file (captured always, capped at 1 MB) |
 | `/memories` | `[load]` | Uploads memories JSON file as-is, or enters waiting mode to validate and load an uploaded JSON file |

@@ -14,11 +14,9 @@ def test_params_default_values():
     assert p.memory_file == "pletykas-memory.json"
     assert p.deepmemory_file == "pletykas-deepmemory.json"
     assert p.model_name == ""
-    assert p.model_large_name == ""
     assert p.model_image_name == ""
     assert p.model_image_size == "1K"
     assert p.model_thinking_level == ""
-    assert p.effective_large_thinking_level == ""
     assert p.effective_image_thinking_level == ""
     assert p.model_embed_name == "google/gemini-embedding-2"
     assert p.model_embed_api_key == ""
@@ -37,7 +35,6 @@ def test_params_cli_parsing():
         "--model-api-base", "https://api.deepseek.com",
         "--model-image-size", "2K",
         "--model-thinking-level", "minimal",
-        "--model-large-thinking-level", "low",
         "--model-image-thinking-level", "medium",
         "--chathistory-file", "custom-chat.json",
         "--memhistory-file", "custom-mem.json",
@@ -51,7 +48,6 @@ def test_params_cli_parsing():
     assert p.model_api_key == "primary-key"
     assert p.model_image_size == "2K"
     assert p.model_thinking_level == "minimal"
-    assert p.effective_large_thinking_level == "low"
     assert p.effective_image_thinking_level == "medium"
     assert p.is_admin(999) is False
     assert p.is_group_authorized(-100987654321) is True
@@ -88,7 +84,6 @@ def test_params_env_parsing(monkeypatch):
     assert p.model_api_key == "env-key"
     assert p.model_image_size == "512x512"
     assert p.model_thinking_level == "high"
-    assert p.effective_large_thinking_level == "high"
     assert p.effective_image_thinking_level == "high"
     assert p.chathistory_file == "env-chat.json"
     assert p.history_file == "env-chat.json"
@@ -109,7 +104,7 @@ def test_params_llm_api_key_fallback(monkeypatch):
     assert p.model_api_key == "fallback-key"
 
 
-def test_params_model_fallback_properties():
+def test_params_image_fallback_properties():
     p = Params()
     p.parse([
         "--bot-token", "token",
@@ -117,11 +112,8 @@ def test_params_model_fallback_properties():
         "--admin-user-ids", "1",
         "--model-api-key", "main-key",
         "--model-api-base", "https://api.main.com",
-        "--model-large-name", "gemini-2.5-flash",
         "--model-image-name", "imagen-3.0-generate-002",
     ])
-    assert p.effective_large_api_key == "main-key"
-    assert p.effective_large_api_base == ""
     assert p.effective_image_api_key == "main-key"
     assert p.effective_image_api_base == ""
 
@@ -131,13 +123,9 @@ def test_params_model_fallback_properties():
         "--group-chat-id", "-100",
         "--admin-user-ids", "1",
         "--model-api-key", "main-key",
-        "--model-large-api-key", "large-key",
-        "--model-large-api-base", "https://api.large.com",
         "--model-image-api-key", "img-key",
         "--model-image-api-base", "https://api.img.com",
     ])
-    assert p.effective_large_api_key == "large-key"
-    assert p.effective_large_api_base == "https://api.large.com"
     assert p.effective_image_api_key == "img-key"
     assert p.effective_image_api_base == "https://api.img.com"
 

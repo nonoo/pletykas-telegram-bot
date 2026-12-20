@@ -25,12 +25,6 @@ class Params:
         self.model_api_base: str = ""
         self.model_thinking_level: str = ""
 
-        # Large Multimodal Model for vision/images
-        self.model_large_name: str = ""
-        self.model_large_api_key: str = ""
-        self.model_large_api_base: str = ""
-
-        self.model_large_thinking_level: str = ""
         # Image generation / editing model
         self.model_image_name: str = ""
         self.model_image_api_key: str = ""
@@ -43,22 +37,6 @@ class Params:
         self.model_embed_api_key: str = ""
         self.model_embed_api_base: str = ""
         self.model_embed_dim: int = 0
-
-    @property
-    def effective_large_api_key(self) -> str:
-        return self.model_large_api_key or self.model_api_key
-
-    @property
-    def effective_large_api_base(self) -> str:
-        if self.model_large_api_base:
-            return self.model_large_api_base
-        if self.model_large_name == self.model_name:
-            return self.model_api_base
-        return ""
-    @property
-    def effective_large_thinking_level(self) -> str:
-        return self.model_large_thinking_level or self.model_thinking_level
-
 
     @property
     def effective_image_api_key(self) -> str:
@@ -180,32 +158,6 @@ class Params:
             help="Thinking level for primary model (e.g. minimal, low, medium, high, 0; empty disables)",
         )
 
-        # Large multimodal model
-        parser.add_argument(
-            "--model-large-name",
-            dest="model_large_name",
-            default=os.environ.get("MODEL_LARGE_NAME", ""),
-            help="Large Multimodal Model name for vision",
-        )
-        parser.add_argument(
-            "--model-large-api-key",
-            dest="model_large_api_key",
-            default=os.environ.get("MODEL_LARGE_API_KEY", ""),
-            help="API key for large multimodal model (falls back to primary API key)",
-        )
-        parser.add_argument(
-            "--model-large-api-base",
-            dest="model_large_api_base",
-            default=os.environ.get("MODEL_LARGE_API_BASE", ""),
-            help="Base URL for large multimodal model API",
-        )
-        parser.add_argument(
-            "--model-large-thinking-level",
-            dest="model_large_thinking_level",
-            default=os.environ.get("MODEL_LARGE_THINKING_LEVEL", ""),
-            help="Thinking level for vision/large model (e.g. minimal, low, medium, high, 0; empty disables)",
-        )
-
         # Image generation model
         parser.add_argument(
             "--model-image-name",
@@ -303,10 +255,6 @@ class Params:
 
         self.model_api_base = parsed_args.model_api_base.strip()
         self.model_thinking_level = parsed_args.model_thinking_level.strip()
-        self.model_large_name = parsed_args.model_large_name.strip()
-        self.model_large_api_key = parsed_args.model_large_api_key.strip()
-        self.model_large_api_base = parsed_args.model_large_api_base.strip()
-        self.model_large_thinking_level = parsed_args.model_large_thinking_level.strip()
         self.model_image_name = parsed_args.model_image_name.strip()
         self.model_image_api_key = parsed_args.model_image_api_key.strip()
         self.model_image_api_base = parsed_args.model_image_api_base.strip()

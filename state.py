@@ -88,7 +88,6 @@ class StateManager:
             "talkativeness": 5,
             "cooldown_sec": 3,
             "deep_archive_days": 3,
-            "image_interpretation_large_model": True,
             "debug": False,
             "nicknames": ["pletyi", "pletyo"],
             "sleep_schedule": {
@@ -300,6 +299,7 @@ class StateManager:
                 loaded.pop("stats", None)
                 loaded.pop("search_grounding", None)
                 loaded.pop("search_small_model", None)
+                loaded.pop("image_interpretation_large_model", None)
                 spont = loaded.get("spontaneous_messages")
                 if not isinstance(spont, dict):
                     loaded["spontaneous_messages"] = {
@@ -512,14 +512,6 @@ class StateManager:
         """Sets the hot-memory archive age threshold in days. 0 disables age-based candidacy."""
         clamped = max(0, int(days))
         self.data["deep_archive_days"] = clamped
-        self.save()
-
-    # Image Interpretation Model Selection
-    def is_image_interpretation_large_model(self) -> bool:
-        return bool(self.data.get("image_interpretation_large_model", True))
-
-    def set_image_interpretation_large_model(self, active: bool) -> None:
-        self.data["image_interpretation_large_model"] = bool(active)
         self.save()
 
     # Sleep Schedule

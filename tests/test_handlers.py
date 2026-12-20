@@ -313,20 +313,6 @@ async def test_admin_commands_private_chat(test_setup):
     await handlers.cmd_debug(mock_update, mock_context)
     assert s.is_debug_mode() is False
 
-    # /image_large
-    mock_context.args = []
-    await handlers.cmd_image_large_model(mock_update, mock_context)
-    assert "Large Model for Image Interpretation is currently" in mock_msg.reply_text.call_args[0][0]
-
-    mock_context.args = ["off"]
-    await handlers.cmd_image_large_model(mock_update, mock_context)
-    assert s.is_image_interpretation_large_model() is False
-
-    mock_context.args = ["on"]
-    await handlers.cmd_image_large_model(mock_update, mock_context)
-    assert s.is_image_interpretation_large_model() is True
-
-
     # /prompt view (downloads prompt document)
     mock_msg.document = None
     mock_msg.reply_document = AsyncMock()
@@ -720,7 +706,7 @@ async def test_status_cmd_shows_next_spontaneous_firing_timestamp(test_setup):
     await handlers.cmd_status(mock_update, mock_context)
     status_reply = mock_msg.reply_text.call_args[0][0]
     assert "• Spontaneous Messages: <code>ON (every 2-4h, random) (Next: 20" in status_reply
-    assert "  - Larger: <code>" in status_reply
+    assert "  - Image: <code>" in status_reply
 
     # 3. /spontaneous with no args shows Next Firing timestamp
     mock_context.args = []
