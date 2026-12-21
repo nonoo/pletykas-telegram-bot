@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
@@ -19,6 +20,7 @@ from google.genai import types
 from PIL import Image
 
 from params import (
+    ALLOWED_VIDEO_RATIOS,
     DEFAULT_VIDEO_DURATION,
     DEFAULT_VIDEO_RATIO,
     VIDEO_MAX_DURATION,
@@ -138,6 +140,78 @@ def strip_decision_tags(text: str) -> Tuple[str, bool]:
     """
     saw_no_reply = bool(re.search(r"<NO_REPLY(?::\s*[^>]*?)?>", text, re.IGNORECASE))
     return _DECISION_TAG_RE.sub("", text).strip(), saw_no_reply
+
+
+_VIDEO_RATIO_WORDS = (
+    (
+        "9:16",
+        re.compile(
+            r"\b(?:vertical\w*|portrait\w*|tall\b|upright\b|"
+            r"vertikalis\w*|fuggoleges\w*|portre\w*|"
+            r"allo(?:t|nak|ban|ba|bol|val|va|formatum\w*)?\b)"
+        ),
+    ),
+    (
+        "16:9",
+        re.compile(r"\b(?:horizontal\w*|landscape\w*|widescreen\b|wide\b|vizszintes\w*|fekvo\w*)"),
+    ),
+    (
+        "1:1",
+        re.compile(r"\b(?:square\w*|negyzet\w*)"),
+    ),
+)
+_VIDEO_RATIO_TOKEN_RE = re.compile(r"(?<!\d)(21|16|9|4|3|1)\s*[:/x×]\s*(9|16|4|3|1)(?!\d)")
+_VIDEO_RATIO_NEGATIONS = {
+    "not", "no", "never", "dont", "don't", "without", "avoid",
+    "nem", "ne", "nincs", "kiveve",
+}
+
+
+def _normalize_video_ratio_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _video_ratio_match_negated(clause: str, start: int) -> bool:
+    prefix = clause[max(0, start - 48):start]
+    words = re.findall(r"[a-z']+", prefix)[-4:]
+    if any(word in _VIDEO_RATIO_NEGATIONS for word in words):
+        return True
+    tail = " ".join(words)
+    return tail.endswith("instead of") or tail.endswith("rather than")
+
+
+def infer_video_ratio_from_text(text: str) -> Optional[str]:
+    """Infers an explicitly requested video aspect ratio from orientation wording.
+
+    Handles vertical/portrait (9:16), horizontal/landscape (16:9), square (1:1), explicit
+    ratios, negations like "vertical, not horizontal" or "ne vízszintes", and Hungarian terms.
+    Returns None when no ratio or orientation was requested (or the request is ambiguous).
+    """
+    normalized = _normalize_video_ratio_text(text)
+    if not normalized.strip():
+        return None
+    scores: Dict[str, int] = {ratio: 0 for ratio in ALLOWED_VIDEO_RATIOS}
+    clauses = re.split(r"[,.;!?]|\b(?:but|however|hanem|de)\b", normalized)
+    for clause in clauses:
+        for match in _VIDEO_RATIO_TOKEN_RE.finditer(clause):
+            ratio = f"{match.group(1)}:{match.group(2)}"
+            if ratio in scores:
+                scores[ratio] += -1 if _video_ratio_match_negated(clause, match.start()) else 1
+        for ratio, pattern in _VIDEO_RATIO_WORDS:
+            for match in pattern.finditer(clause):
+                scores[ratio] += -1 if _video_ratio_match_negated(clause, match.start()) else 1
+
+    positive = {ratio: score for ratio, score in scores.items() if score > 0}
+    if positive:
+        top = max(positive.values())
+        winners = [ratio for ratio, score in positive.items() if score == top]
+        return winners[0] if len(winners) == 1 else None
+    if scores["16:9"] < 0 and scores["9:16"] == 0:
+        return "9:16"
+    if scores["9:16"] < 0 and scores["16:9"] == 0:
+        return "16:9"
+    return None
 
 
 def sanitize_reply_text(text: str) -> str:
@@ -1040,7 +1114,10 @@ class LLMClient:
                 if duration_raw
                 else default_duration
             )
-            ratio = coerce_video_ratio(ratio_raw, default_ratio) if ratio_raw else default_ratio
+            if ratio_raw:
+                ratio = infer_video_ratio_from_text(ratio_raw) or coerce_video_ratio(ratio_raw, default_ratio)
+            else:
+                ratio = default_ratio
             if prompt:
                 spec = {
                     "type": "video",
@@ -1364,6 +1441,7 @@ class LLMClient:
         )
 
     def _build_static_instructions(self) -> str:
+        default_duration, default_ratio = self._video_defaults()
         image_capability = """[Image Generation & Modification Capability]
 If a user asks you to generate a new image, or asks you to change an existing image (NOT a video; in natural language — they do NOT need to say "edit"; e.g. "make it black and white", "remove the person on the left", "szerkeszd..."):
 Output a special image block:
@@ -1383,7 +1461,7 @@ Rules:
 - If you need to see an earlier image before writing the prompt or deciding, request it with <FETCH_IMAGE:message_id> first. You do not need to fetch an image just to set Source to its message ID.
 - When several images exist and the user asks to edit one, use the message ID from the transcript that matches the user's reference; do not blindly use the newest or most recent one.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Prompt:', 'Caption:', 'Status:', 'Source:', 'Mode:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
-        video_capability = """[Video Generation & Editing Capability]
+        video_capability = f"""[Video Generation & Editing Capability]
 If a user asks you to generate a new video or to change/edit an existing video (in natural language — they do NOT need to say "edit"; e.g. "make this video anime", "animate this photo", "add an explosion", "csinálj videót..."):
 Output a special video block:
 <GENERATE_VIDEO>
@@ -1393,7 +1471,7 @@ Status: <short in-character progress message in the chat language telling the ch
 Source: <message ID of the video or image the user asks to edit, 'reply' if the trigger message replies to that media, or 'new' for a fresh video>
 Mode: <'modify' ONLY when editing an existing video, or 'generate' when creating a new or regenerated video (including animating a still photo)>
 Duration: <ONLY include this line if the user explicitly requested a non-default duration; whole seconds from 4 to 30; otherwise OMIT this line>
-Ratio: <ONLY include this line if the user explicitly requested a non-default aspect ratio: 16:9, 9:16, 1:1, 4:3, 3:4, or 21:9; otherwise OMIT this line>
+Ratio: <REQUIRED when the user requests a vertical/portrait/tall video -> write 9:16; horizontal/landscape/wide -> write 16:9; square -> write 1:1; also include when the user names 4:3, 3:4, or 21:9. Otherwise OMIT this line>
 Reference Images: <optional comma-separated message IDs or 'reply' for photos/images to use as references>
 Reference Videos: <optional comma-separated message IDs or 'reply' for videos to use as references>
 Reference Audios: <optional comma-separated message IDs or 'reply' for audio/voice clips to use as references>
@@ -1405,7 +1483,8 @@ Rules:
 - Turning a still photo/image into a video (e.g. "animate this photo", "make a video from this image", "csinálj a képből videót") is ALWAYS a new generation: Mode: generate, Source: new, photo listed in Reference Images. NEVER use Mode: modify with a photo as Source; Mode: modify requires an existing video in Source or Reference Videos.
 - Use Reference Videos / Reference Audios when the user refers to or replies to existing video/audio/voice messages. You may list multiple message IDs separated by commas. Reference Images are numbered @Image1, @Image2...; Reference Videos @Video1, @Video2...; Reference Audios @Audio1, @Audio2... in the order listed.
 - Include Reference Images / Reference Videos / Reference Audios ONLY when the user explicitly asks to use that media or the current trigger/reply is that media. Do NOT add unrelated image/video/audio IDs from earlier turns as references, and never carry over references from a previous request.
-- IMPORTANT: Duration and Ratio MUST BE OMITTED completely unless the user explicitly asks for that parameter. The bot automatically uses the configured defaults (6 seconds, 16:9) when omitted. NEVER invent, guess, or choose a duration or aspect ratio yourself. Valid durations are whole seconds 4-30; valid ratios are 16:9, 9:16, 1:1, 4:3, 3:4, 21:9. If the user asks for under 4 seconds, set Duration: 4; if above 30, set Duration: 30. When clamping, make the Caption reflect the actual duration used.
+- IMPORTANT: When the user asks for a vertical/portrait/tall video (including "vertical", "portrait", "tall", "függőleges", "álló", "not horizontal", "ne vízszintes"), you MUST include `Ratio: 9:16` — NEVER omit Ratio or use 16:9 in that case. When the user asks for a horizontal/landscape/wide video (including "horizontal", "landscape", "vízszintes", "fekvő", "not vertical", "ne függőleges"), you MUST include `Ratio: 16:9`. Square/"négyzet" means `Ratio: 1:1`. When the user names an aspect ratio, include that exact ratio. Only omit Ratio when the user did not mention orientation or aspect ratio at all.
+- Duration: omit unless the user explicitly requests one. NEVER invent, guess, or choose a duration or aspect ratio yourself. When Duration/Ratio are omitted, the bot uses the configured defaults ({default_duration} seconds, {default_ratio}). Valid durations are whole seconds 4-30; valid ratios are 16:9, 9:16, 1:1, 4:3, 3:4, 21:9. If the user asks for under 4 seconds, set Duration: 4; if above 30, set Duration: 30. When clamping, make the Caption reflect the actual duration used.
 - To edit or use an earlier video/image/audio that is referenced only by description, use its message ID from the transcript markers. Do not fabricate an ID. If the user directly replies to media, 'reply' is preferred. When the trigger replies to a video/image/audio and the user says 'this', 'it', 'belőle', 'ebből', 'rajta' or similar without naming a different ID: in Mode: modify use Source: reply for that replied-to media (never reuse an older Source); in Mode: generate put the replied-to media in Reference Images/Videos/Audios (with Source: new) and refer to it by its @Image/@Video/@Audio tag. Never list the same media in both Source and Reference Videos/Images/Audios.
 - When the user replies to a video and asks for a new video based on it (e.g. 'generalj egy uj videot ez alapjan', 'make a new video based on this'), use Mode: generate, Source: new, and put the replied-to video in Reference Videos (use 'reply' or its message ID) as @Video1. Do NOT omit the replied-to video reference.
 - IMPORTANT: Editing, modifying, or animating a video (including replying to a Telegram video/video note or a '[Generated Video: ...]' entry) MUST use <GENERATE_VIDEO> with Mode: modify — NEVER <GENERATE_IMAGE>.

@@ -3694,6 +3694,49 @@ async def test_video_generate_dispatch_defaults_and_safety_identifier(test_setup
 
 
 @pytest.mark.asyncio
+async def test_video_dispatch_respects_vertical_orientation_request(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7011)
+    sent_video.video = MagicMock(file_id="vertical-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7998))
+    mock_context = MagicMock(bot=mock_bot)
+
+    trigger_entry = {
+        "id": 9010,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi legyen vertikális videó, ne horizontális",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    video_spec = {
+        "type": "video",
+        "prompt": "A vertical clip",
+        "caption": "Függőleges videó!",
+        "status": "Készítem a vertikális videót...",
+        "source": "new",
+        "mode": "generate",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+
+    with patch.object(llm, "generate_video", AsyncMock(return_value=b"mp4-bytes")) as mock_gen:
+        result = await handlers._dispatch_video_action(
+            mock_context, p.group_chat_id, True, 9010, trigger_entry, None, video_spec, None
+        )
+
+    assert result is None
+    assert mock_gen.call_args.kwargs["ratio"] == "9:16"
+    mock_bot.send_video.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
     p, s, m, llm, handlers = test_setup
     mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")

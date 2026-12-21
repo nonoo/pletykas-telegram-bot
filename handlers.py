@@ -35,6 +35,7 @@ from llm import (
     ImageSafetyBlockedError,
     VideoSafetyBlockedError,
     compress_image,
+    infer_video_ratio_from_text,
     sanitize_reply_text,
 )
 from memory import MemoryManager, validate_memory_dict
@@ -2114,6 +2115,18 @@ class BotHandlers:
                 requester_text = str(requester_id).strip()
                 if requester_text and requester_text != "0":
                     safety_identifier = requester_text
+
+        # Respect explicit orientation wording even if the model omitted or misread Ratio.
+        requested_ratio = None
+        if trigger_entry:
+            requested_ratio = infer_video_ratio_from_text(str(trigger_entry.get("text") or ""))
+            if not requested_ratio:
+                requested_ratio = infer_video_ratio_from_text(str(trigger_entry.get("reply_to_text") or ""))
+        if requested_ratio and ratio != requested_ratio:
+            logger.info("Using user-requested video ratio %s instead of %s", requested_ratio, ratio)
+            ratio = requested_ratio
+            video_spec = dict(video_spec)
+            video_spec["ratio"] = ratio
 
         ref_images, ref_videos, ref_audios, source_error = await self._resolve_video_references(
             video_spec, mode, photo_entry, trigger_entry, context

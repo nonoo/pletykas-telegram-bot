@@ -12,6 +12,7 @@ from llm import (
     VideoGenerationError,
     VideoSafetyBlockedError,
     compress_image,
+    infer_video_ratio_from_text,
     sanitize_reply_text,
 )
 from params import Params
@@ -1763,6 +1764,39 @@ async def test_curate_forget_failure_returns_none():
         assert res is None
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("legyen vertikális videó, ne horizontális", "9:16"),
+        ("vertical video, not horizontal", "9:16"),
+        ("ne legyen vízszintes", "9:16"),
+        ("legyen álló formátumú", "9:16"),
+        ("nem vertikális, hanem vízszintes", "16:9"),
+        ("horizontal landscape video", "16:9"),
+        ("legyen négyzet alakú", "1:1"),
+        ("nem 16:9, hanem 9:16", "9:16"),
+        ("ne 16:9 legyen", "9:16"),
+        ("csinálj egy videót", None),
+        ("vertical or horizontal", None),
+        ("not square", None),
+    ],
+)
+def test_infer_video_ratio_from_text(text, expected):
+    assert infer_video_ratio_from_text(text) == expected
+
+
+def test_video_prompt_maps_orientation_and_uses_configured_defaults():
+    p = Params()
+    p.model_video_duration = 8
+    p.model_video_ratio = "9:16"
+    client = LLMClient(p, StateManager("test.json"))
+
+    static = client._build_static_instructions()
+    assert "vertical/portrait/tall" in static
+    assert "horizontal/landscape/wide" in static
+    assert "configured defaults (8 seconds, 9:16)" in static
+
+
 def test_extract_generate_video():
     p = Params()
     p.model_video_duration = 6
@@ -1821,6 +1855,11 @@ Hope you like it!"""
         "<GENERATE_VIDEO>\nPrompt: x\nDuration: 99\nRatio: 9:16\n</GENERATE_VIDEO>"
     )
     assert spec["duration"] == 30
+    assert spec["ratio"] == "9:16"
+
+    _, spec = client._extract_generate_video(
+        "<GENERATE_VIDEO>\nPrompt: x\nRatio: vertical, not horizontal\n</GENERATE_VIDEO>"
+    )
     assert spec["ratio"] == "9:16"
 
     # Transcript annotation dialect ([Generated Video: prompt] caption)

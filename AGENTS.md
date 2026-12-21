@@ -184,7 +184,7 @@ Managed by `MemoryManager` (same schema, validation, and daily 3-file backup rot
   Source: <message ID | reply | new>
   Mode: <generate | modify>
   Duration: <optional whole seconds 4-30; defaults to configured 6>
-  Ratio: <optional 16:9 | 9:16 | 1:1 | 4:3 | 3:4 | 21:9; defaults to configured 16:9>
+  Ratio: <optional 16:9 | 9:16 | 1:1 | 4:3 | 3:4 | 21:9; defaults to configured 16:9; vertical/portrait/függőleges/álló maps to 9:16 and horizontal/landscape/vízszintes/fekvő maps to 16:9, enforced from trigger text if the model omits or misreads it>
   Reference Images: <optional comma-separated message IDs, 'reply', or https URLs>
   Reference Videos: <optional comma-separated message IDs, 'reply', or https URLs>
   Reference Audios: <optional comma-separated message IDs, 'reply', or https URLs>
