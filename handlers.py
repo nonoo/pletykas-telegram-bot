@@ -31,6 +31,7 @@ from telegram.ext import (
 )
 
 from deepmem import DeepMemoryIndex, sidecar_path_for
+import llm as llm_module
 from llm import (
     LLMClient,
     ImageSafetyBlockedError,
@@ -2155,10 +2156,12 @@ class BotHandlers:
         caption = video_spec.get("caption") or reply_text or ""
         source = video_spec.get("source", "new")
         mode = self._normalize_media_mode(video_spec.get("mode", "generate"))
-        duration = video_spec.get("duration")
+        duration_raw = video_spec.get("duration")
+        duration_explicit = bool(
+            video_spec.get("duration_explicit", duration_raw is not None)
+        )
+        duration = duration_raw if duration_explicit else None
         ratio = video_spec.get("ratio")
-        if duration is None:
-            duration = self.state.get_video_duration()
         if ratio is None:
             ratio = self.state.get_video_ratio()
         safety_identifier = ""
@@ -2204,6 +2207,19 @@ class BotHandlers:
                 "I couldn't find the video or referenced media — "
                 "reply to it or send it again. 🎥"
             )
+
+        if duration is None:
+            if not duration_explicit and ref_videos:
+                ref_duration = await llm_module.probe_reference_video_duration(ref_videos)
+                if ref_duration is not None:
+                    logger.info(
+                        "Using reference video duration %ss instead of default %ss",
+                        ref_duration,
+                        self.state.get_video_duration(),
+                    )
+                    duration = ref_duration
+            if duration is None:
+                duration = self.state.get_video_duration()
 
         await self._send_generation_status(
             context=context,

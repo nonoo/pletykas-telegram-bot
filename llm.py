@@ -310,6 +310,35 @@ async def _probe_media_duration(path: str) -> Optional[float]:
     return duration if duration > 0 else None
 
 
+async def probe_video_duration(video_bytes: bytes) -> Optional[int]:
+    """Probes a local reference video's length as whole seconds clamped to 4..30."""
+    if not shutil.which("ffprobe"):
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "input.bin")
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+        duration = await _probe_media_duration(in_path)
+    if duration is None or not math.isfinite(duration):
+        return None
+    seconds = int(duration + 0.5)
+    return max(VIDEO_MIN_DURATION, min(VIDEO_MAX_DURATION, seconds))
+
+
+async def probe_reference_video_duration(
+    reference_videos: Optional[List[Union[bytes, str]]],
+) -> Optional[int]:
+    """Returns the first probeable local reference video's clamped duration."""
+    videos = [item for item in (reference_videos or []) if item]
+    for item in videos[:VIDEO_MAX_REFERENCE_VIDEOS]:
+        if isinstance(item, str):
+            continue
+        duration = await probe_video_duration(bytes(item))
+        if duration is not None:
+            return duration
+    return None
+
+
 def select_video_aspect_ratio(
     width: Any, height: Any, rotation: Any = 0
 ) -> Optional[str]:
@@ -1210,9 +1239,10 @@ class LLMClient:
                     reference_audios = self._split_reference_tokens(line.split(":", 1)[1])
 
             default_duration, default_ratio = self._video_defaults()
+            duration_explicit = bool(duration_raw)
             duration = (
                 coerce_video_duration(duration_raw, default_duration, clamp=True)
-                if duration_raw
+                if duration_explicit
                 else default_duration
             )
             if ratio_raw:
@@ -1228,6 +1258,7 @@ class LLMClient:
                     "source": source or "new",
                     "mode": mode or "generate",
                     "duration": duration,
+                    "duration_explicit": duration_explicit,
                     "ratio": ratio,
                     "reference_images": reference_images,
                     "reference_videos": reference_videos,
@@ -1259,6 +1290,7 @@ class LLMClient:
             "source": "new",
             "mode": "generate",
             "duration": default_duration,
+            "duration_explicit": False,
             "ratio": default_ratio,
             "reference_images": [],
             "reference_videos": [],
@@ -1604,7 +1636,7 @@ Caption: <your in-character message or response in the chat language to accompan
 Status: <short in-character progress message in the chat language telling the chat you started working on the video; different from Caption>
 Source: <message ID of the video or image the user asks to edit, 'reply' if the trigger message replies to that media, or 'new' for a fresh video>
 Mode: <'modify' ONLY when editing an existing video, or 'generate' when creating a new or regenerated video (including animating a still photo)>
-Duration: <ONLY include this line if the user explicitly requested a non-default duration; whole seconds from 4 to 30; otherwise OMIT this line>
+Duration: <ONLY include this line if the user explicitly requested a non-default duration; whole seconds from 4 to 30; otherwise OMIT this line so the bot uses the reference video's length when one is supplied, or the configured default>
 Ratio: <REQUIRED when the user requests a vertical/portrait/tall video -> write 9:16; horizontal/landscape/wide -> write 16:9; square -> write 1:1; also include when the user names 4:3, 3:4, or 21:9. Otherwise OMIT this line>
 Reference Images: <optional comma-separated message IDs or 'reply' for photos/images to use as references>
 Reference Videos: <optional comma-separated message IDs or 'reply' for videos to use as references>
@@ -1619,7 +1651,7 @@ Rules:
 - Use Reference Videos / Reference Audios when the user refers to or replies to existing video/audio/voice messages. You may list multiple message IDs separated by commas. Reference Images are numbered @Image1, @Image2...; Reference Videos @Video1, @Video2...; Reference Audios @Audio1, @Audio2... in the order listed.
 - Include Reference Images / Reference Videos / Reference Audios ONLY when the user explicitly asks to use that media or the current trigger/reply is that media. Do NOT add unrelated image/video/audio IDs from earlier turns as references, and never carry over references from a previous request.
 - IMPORTANT: When the user asks for a vertical/portrait/tall video (including "vertical", "portrait", "tall", "függőleges", "álló", "not horizontal", "ne vízszintes"), you MUST include `Ratio: 9:16` — NEVER omit Ratio or use 16:9 in that case. When the user asks for a horizontal/landscape/wide video (including "horizontal", "landscape", "vízszintes", "fekvő", "not vertical", "ne függőleges"), you MUST include `Ratio: 16:9`. Square/"négyzet" means `Ratio: 1:1`. When the user names an aspect ratio, include that exact ratio. Only omit Ratio when the user did not mention orientation or aspect ratio at all.
-- Duration: omit unless the user explicitly requests one. NEVER invent, guess, or choose a duration or aspect ratio yourself. When Duration/Ratio are omitted, the bot uses the configured defaults ({default_duration} seconds, {default_ratio}). Valid durations are whole seconds 4-30; valid ratios are 16:9, 9:16, 1:1, 4:3, 3:4, 21:9. If the user asks for under 4 seconds, set Duration: 4; if above 30, set Duration: 30. When clamping, make the Caption reflect the actual duration used.
+- Duration: omit unless the user explicitly requests one. NEVER invent, guess, or choose a duration or aspect ratio yourself. When Duration is omitted and a reference video is supplied, the bot uses that video's length (rounded and clamped to 4-30 seconds); otherwise omitted Duration/Ratio use the configured defaults ({default_duration} seconds, {default_ratio}), with a local reference video overriding the default ratio. Valid durations are whole seconds 4-30; valid ratios are 16:9, 9:16, 1:1, 4:3, 3:4, 21:9. If the user asks for under 4 seconds, set Duration: 4; if above 30, set Duration: 30. When clamping, make the Caption reflect the actual duration used.
 - To edit or use an earlier video/image/audio that is referenced only by description, use its message ID from the transcript markers. Do not fabricate an ID. If the user directly replies to media, 'reply' is preferred. When the trigger replies to a video/image/audio and the user says 'this', 'it', 'belőle', 'ebből', 'rajta' or similar without naming a different ID: in Mode: modify use Source: reply for that replied-to media (never reuse an older Source); in Mode: generate put the replied-to media in Reference Images/Videos/Audios (with Source: new) and refer to it by its @Image/@Video/@Audio tag. Never list the same media in both Source and Reference Videos/Images/Audios.
 - When the user replies to a video and asks for a new video based on it (e.g. 'generalj egy uj videot ez alapjan', 'make a new video based on this'), use Mode: generate, Source: new, and put the replied-to video in Reference Videos (use 'reply' or its message ID) as @Video1. Do NOT omit the replied-to video reference.
 - IMPORTANT: Editing, modifying, or animating a video (including replying to a Telegram video/video note or a '[Generated Video: ...]' entry) MUST use <GENERATE_VIDEO> with Mode: modify — NEVER <GENERATE_IMAGE>.
@@ -2517,9 +2549,10 @@ Timezone: {timezone_str}
         video_key = self.params.effective_video_api_key
         video_base = self.params.effective_video_api_base
         default_duration, default_ratio = self._video_defaults()
+        duration_explicit = duration is not None
         duration_value = (
             coerce_video_duration(duration, default_duration, clamp=True)
-            if duration is not None
+            if duration_explicit
             else default_duration
         )
         ratio_value = (
@@ -2529,6 +2562,16 @@ Timezone: {timezone_str}
         )
         reference_ratio = None
         videos = [item for item in (reference_videos or []) if item]
+        if not duration_explicit:
+            reference_duration = await probe_reference_video_duration(videos)
+            if reference_duration is not None:
+                if reference_duration != duration_value:
+                    logger.info(
+                        "Using reference video duration %s instead of default %s",
+                        reference_duration,
+                        duration_value,
+                    )
+                duration_value = reference_duration
         for item in videos[:VIDEO_MAX_REFERENCE_VIDEOS]:
             if isinstance(item, str):
                 continue

@@ -3866,6 +3866,7 @@ async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
     }
     with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
          patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch("llm.probe_video_duration", AsyncMock(return_value=9)), \
          patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen:
         await handlers._execute_evaluation(
             mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8002
@@ -3878,6 +3879,65 @@ async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
     assert gen_kwargs["ratio"] == "9:16"
     assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
     assert gen_kwargs["safety_identifier"] == "55"
+    mock_bot.send_video.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_video_edit_uses_reference_video_duration_when_omitted(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7012)
+    sent_video.video = MagicMock(file_id="duration-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_bot.get_file = AsyncMock(return_value=_mock_download_file(b"source-video-bytes"))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.set_video_duration(11)
+    s.append_chat_message({
+        "id": 8201,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 9s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "vid-duration-file",
+    })
+    s.append_chat_message({
+        "id": 8202,
+        "from_user_id": 55,
+        "from_user_name": "Alice",
+        "text": "pletyi szerkeszd ezt a videot vizesfestes stilusba",
+        "media_type": "none",
+        "reply_to_msg_id": 8201,
+        "reply_to_user_name": "Norbert",
+    })
+
+    _, video_spec = llm._extract_generate_video(
+        "<GENERATE_VIDEO>\n"
+        "Prompt: Edit @Video1 into watercolor style\n"
+        "Caption: Kész a vizesfestés!\n"
+        "Source: reply\n"
+        "Mode: modify\n"
+        "Ratio: 16:9\n"
+        "</GENERATE_VIDEO>"
+    )
+    assert video_spec["duration_explicit"] is False
+
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen:
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8202
+        )
+
+    mock_probe_d.assert_awaited_once_with(b"source-video-bytes")
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["duration"] == 9
+    assert gen_kwargs["mode"] == "modify"
+    assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
     mock_bot.send_video.assert_awaited_once()
 
 
@@ -3921,6 +3981,7 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
     }
     with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, image_spec, None))), \
          patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch("llm.probe_video_duration", AsyncMock(return_value=7)), \
          patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen, \
          patch.object(llm, "generate_image", AsyncMock()) as mock_image_gen:
         await handlers._execute_evaluation(
@@ -3931,7 +3992,7 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
     mock_gen.assert_awaited_once()
     gen_kwargs = mock_gen.call_args.kwargs
     assert gen_kwargs["mode"] == "modify"
-    assert gen_kwargs["duration"] == 11
+    assert gen_kwargs["duration"] == 7
     assert gen_kwargs["ratio"] == "1:1"
     assert gen_kwargs["prompt"] == "Edit @Video1 so the computer keeps its shape"
     assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]

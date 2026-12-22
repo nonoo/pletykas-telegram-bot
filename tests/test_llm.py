@@ -15,6 +15,7 @@ from llm import (
     infer_video_ratio_from_text,
     normalize_video_for_meta_with_audio_info,
     probe_video_aspect_ratio,
+    probe_video_duration,
     sanitize_reply_text,
     select_video_aspect_ratio,
 )
@@ -1865,6 +1866,20 @@ async def test_probe_video_aspect_ratio_uses_display_rotation():
         assert await probe_video_aspect_ratio(b"rotated-video") == "3:4"
 
 
+@pytest.mark.asyncio
+async def test_probe_video_duration_rounds_and_clamps():
+    with patch("llm.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch(
+             "llm._probe_media_duration",
+             AsyncMock(side_effect=[6.315, 2.2, 42.6, 3.49, None]),
+         ):
+        assert await probe_video_duration(b"video") == 6
+        assert await probe_video_duration(b"video") == 4
+        assert await probe_video_duration(b"video") == 30
+        assert await probe_video_duration(b"video") == 4
+        assert await probe_video_duration(b"video") is None
+
+
 def test_video_prompt_maps_orientation_and_uses_configured_defaults():
     p = Params()
     s = StateManager("test.json")
@@ -1935,6 +1950,7 @@ Hope you like it!"""
     assert spec["source"] == "1042"
     assert spec["mode"] == "modify"
     assert spec["duration"] == 12
+    assert spec["duration_explicit"] is True
     assert spec["ratio"] == "9:16"
     assert spec["reference_images"] == ["100", "200"]
     assert spec["reference_videos"] == ["reply"]
@@ -1946,6 +1962,7 @@ Hope you like it!"""
     )
     assert cleaned == ""
     assert spec["duration"] == 6
+    assert spec["duration_explicit"] is False
     assert spec["ratio"] == "16:9"
     assert spec["source"] == "new"
     assert spec["mode"] == "generate"
@@ -1975,6 +1992,7 @@ Hope you like it!"""
     assert spec["prompt"] == "A surfing cat"
     assert spec["caption"] == "Szia!"
     assert spec["source"] == "new" and spec["mode"] == "generate"
+    assert spec["duration_explicit"] is False
 
 
 def test_sanitize_reply_text_strips_generate_video_markup():
@@ -2011,6 +2029,7 @@ async def test_evaluate_and_reply_returns_video_spec():
     assert media_spec["type"] == "video"
     assert media_spec["prompt"] == "A dancing robot"
     assert media_spec["duration"] == 8
+    assert media_spec["duration_explicit"] is True
     assert media_spec["ratio"] == "1:1"
 
 
@@ -2175,6 +2194,49 @@ async def test_generate_video_uses_stored_default_settings():
 
 
 @pytest.mark.asyncio
+async def test_generate_video_uses_reference_video_duration_when_omitted():
+    p = Params()
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-ref-duration"
+    content_url = "https://openrouter.ai/api/v1/videos/job-ref-duration/content?index=0"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-ref-duration", "polling_url": polling_url, "status": "pending"}),
+    )
+    done_resp = _video_response(
+        200,
+        json.dumps({
+            "id": "job-ref-duration",
+            "status": "completed",
+            "unsigned_urls": [content_url],
+        }),
+    )
+    session = _video_session(submit_resp, [done_resp], _video_response(200, data=b"mp4-ref"))
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()), \
+         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
+         patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="4:3")), \
+         patch(
+             "llm.normalize_video_for_meta_with_audio_info",
+             AsyncMock(return_value=(b"norm-video", True)),
+         ):
+        result = await client.generate_video(
+            "Edit @Video1",
+            mode="modify",
+            reference_videos=[b"raw-video"],
+        )
+
+    assert result == b"mp4-ref"
+    mock_probe_d.assert_awaited_once_with(b"raw-video")
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["duration"] == 9
+    assert payload["task"] == "edit"
+
+
+@pytest.mark.asyncio
 async def test_generate_video_overrides_and_reference_media():
     p = Params()
     p.model_api_key = "or-key"
@@ -2195,6 +2257,7 @@ async def test_generate_video_overrides_and_reference_media():
     image_bytes = _tiny_png("red")
     with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
          patch("llm.asyncio.sleep", AsyncMock()), \
+         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
          patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="4:3")) as mock_probe_v, \
          patch("llm.normalize_video_for_meta_with_audio_info", AsyncMock(return_value=(b"norm-video", True))) as mock_norm_v, \
          patch("llm.normalize_audio_for_meta", AsyncMock(return_value=b"norm-audio")) as mock_norm_a:
@@ -2210,6 +2273,7 @@ async def test_generate_video_overrides_and_reference_media():
         )
 
     assert result == b"edited-mp4"
+    mock_probe_d.assert_not_awaited()
     mock_probe_v.assert_awaited_once_with(b"raw-video")
     mock_norm_v.assert_awaited_once_with(b"raw-video", "4:3")
     mock_norm_a.assert_awaited_once_with(b"raw-audio")
