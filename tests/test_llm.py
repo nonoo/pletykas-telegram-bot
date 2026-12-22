@@ -411,6 +411,9 @@ def test_sanitize_reply_text_strips_leftover_protocol_markup():
     assert sanitize_reply_text("Szia! <FETCH_IMAGE:68839, 68823>") == "Szia!"
     assert sanitize_reply_text("<GENERATE_IMAGE>\nPrompt: x\nCaption: y\n</GENERATE_IMAGE>") == ""
     assert sanitize_reply_text("Szia! <SCHEDULE:cancel:sched_1>") == "Szia!"
+    assert sanitize_reply_text(
+        "Szia!\n<SCHEDULE:reschedule:sched_1>\nTime: +1 day\n</SCHEDULE:reschedule:sched_1>"
+    ) == "Szia!"
     # Drifted description tags must never reach the group as visible text either
     assert sanitize_reply_text('<IMAGE:Fotó egy repülőgép orr-részéről></IMAGE>') == ""
     assert sanitize_reply_text("<IMAGE>a red bicycle</IMAGE> Szia!") == "Szia!"
@@ -1460,11 +1463,52 @@ Beállítottam a havi emlékeztetőt!"""
     assert spec4["action"] == "cancel"
     assert spec4["schedule_id"] == "sched_999"
 
-    # 5. No schedule
-    text5 = "Csak egy sima üzenet."
+    # 5. Reschedule with ID in tag
+    text5 = """Át is raktam holnapra!
+<SCHEDULE:reschedule:sched_1797850578_69169>
+Time: 2026-12-22 21:55:00
+</SCHEDULE:reschedule:sched_1797850578_69169>"""
     cleaned5, spec5 = client._extract_schedule(text5)
-    assert cleaned5 == "Csak egy sima üzenet."
-    assert spec5 is None
+    assert cleaned5 == "Át is raktam holnapra!"
+    assert spec5 is not None
+    assert spec5["action"] == "reschedule"
+    assert spec5["schedule_id"] == "sched_1797850578_69169"
+    assert spec5["time"] == "2026-12-22 21:55:00"
+    assert spec5["interval"] == ""
+    assert spec5["start"] == ""
+    assert spec5["description"] == ""
+
+    # 6. Reschedule alias with body ID and optional fields
+    text6 = """<SCHEDULE:update>
+Schedule ID: sched_888
+Time: +2h
+Interval: 3 days
+Description: Updated check
+extra context line
+</SCHEDULE:update>"""
+    cleaned6, spec6 = client._extract_schedule(text6)
+    assert cleaned6 == ""
+    assert spec6 is not None
+    assert spec6["action"] == "reschedule"
+    assert spec6["schedule_id"] == "sched_888"
+    assert spec6["time"] == "+2h"
+    assert spec6["interval"] == "3 days"
+    assert spec6["description"] == "Updated check extra context line"
+
+    # 7. No schedule
+    text7 = "Csak egy sima üzenet."
+    cleaned7, spec7 = client._extract_schedule(text7)
+    assert cleaned7 == "Csak egy sima üzenet."
+    assert spec7 is None
+
+
+def test_schedule_prompt_supports_reschedule():
+    p = Params()
+    client = LLMClient(p, StateManager("test.json"))
+    static = client._build_static_instructions()
+    assert "<SCHEDULE:reschedule:schedule_id>" in static
+    assert "NEVER cancel an existing schedule" in static
+    assert "preserve its original time of day" in static
 
 
 @pytest.mark.asyncio

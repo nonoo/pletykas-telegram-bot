@@ -20,7 +20,7 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 - **Two-Tier Memory**: Aging facts are demoted to a deep store (`pletykas-deepmemory.json`); relevant deep entries are recalled automatically by embedding similarity and injected into the prompt only when they clear the relevance threshold.
 - **Quiet Hours & Chat Revival**: Optional sleep schedule (`/sleep`) and unprompted conversational revival with polls or banter (`/spontaneous`).
 - **Web Search & Page Fetch Tools**: Any model can search the web (`<WEB_SEARCH:query>`, executed against DuckDuckGo) and read pages (`<FETCH_URL:url>`); the bot runs the tags and feeds the results back in one follow-up round — provider-independent, with no search settings.
-- **Autonomous Scheduled Replies & Reminders**: The LLM can autonomously schedule one-shot or periodic reminders/checks (`<SCHEDULE:oneshot>`, `<SCHEDULE:periodic>`). Timers persist across restarts in `pletykas-sched.json` and are viewable/cancellable via `/scheduled`.
+- **Autonomous Scheduled Replies & Reminders**: The LLM can autonomously schedule one-shot or periodic reminders/checks (`<SCHEDULE:oneshot>`, `<SCHEDULE:periodic>`), and move/postpone or update an active one (`<SCHEDULE:reschedule:id>`) without canceling it. Timers persist across restarts in `pletykas-sched.json` and are viewable/cancellable via `/scheduled`.
 - **Always-On Debug Log**: Raw LLM requests/responses and every incoming/outgoing group message are always captured into an in-memory log with timestamped `[DEBUG ...]` banners, capped at 1 MB by dropping the oldest lines. `/debug [on|off]` only adds stdout streaming; `/debuglog` downloads the log as `pletykas-debuglog.txt`.
 
 ---

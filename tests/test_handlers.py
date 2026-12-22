@@ -2146,7 +2146,44 @@ async def test_execute_evaluation_with_schedule_actions(test_setup):
     assert replies[0]["type"] == "oneshot"
     mock_context.job_queue.run_once.assert_called_once()
 
-    # 2. LLM outputs cancellation
+    # 2. LLM outputs reschedule to next day, preserving description and trigger link
+    now = s.get_current_time()
+    next_day_str = (now + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    sched_reschedule_spec = {
+        "action": "reschedule",
+        "schedule_id": created_id,
+        "time": next_day_str,
+        "interval": "",
+        "start": "",
+        "description": "",
+    }
+    resched_eval_res = ("Át is raktam holnapra!", None, None, sched_reschedule_spec)
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=resched_eval_res)):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1236)
+
+    rescheduled = s.get_scheduled_reply(created_id)
+    assert rescheduled is not None
+    assert datetime.fromisoformat(rescheduled["target_time"]) == (now + timedelta(days=1)).replace(microsecond=0)
+    assert rescheduled["description"] == "Remind Alice about meeting"
+    assert rescheduled["target_msg_id"] == 1234
+    assert mock_context.job_queue.run_once.call_count == 2
+
+    # Unknown reschedule ID is ignored without disturbing active schedules
+    missing_reschedule_spec = {
+        "action": "reschedule",
+        "schedule_id": "sched_missing",
+        "time": "+2h",
+        "interval": "",
+        "start": "",
+        "description": "",
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=("Nem találom.", None, None, missing_reschedule_spec))):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1237)
+    assert len(s.get_scheduled_replies()) == 1
+    assert s.get_scheduled_reply(created_id)["target_time"] == rescheduled["target_time"]
+    assert mock_context.job_queue.run_once.call_count == 2
+
+    # 3. LLM outputs cancellation
     sched_cancel_spec = {
         "action": "cancel",
         "schedule_id": created_id,
@@ -2156,6 +2193,46 @@ async def test_execute_evaluation_with_schedule_actions(test_setup):
         await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1235)
 
     assert len(s.get_scheduled_replies()) == 0
+
+
+@pytest.mark.asyncio
+async def test_reschedule_periodic_schedule_updates_interval_and_description(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=2101))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    now = s.get_current_time()
+    periodic_id = s.add_scheduled_reply({
+        "id": "sched_periodic_resched",
+        "type": "periodic",
+        "target_msg_id": None,
+        "target_time": (now + timedelta(hours=1)).isoformat(),
+        "interval_str": "1 day",
+        "interval_spec": {"years": 0, "months": 0, "days": 1, "hours": 0, "minutes": 0, "seconds": 0},
+        "description": "Daily check",
+        "created_at": now.isoformat(),
+    })
+    spec = {
+        "action": "reschedule",
+        "schedule_id": periodic_id,
+        "time": "+2 days",
+        "interval": "3 days",
+        "start": "",
+        "description": "Every third day check",
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=("Frissítve!", None, None, spec))):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1240)
+
+    updated = s.get_scheduled_reply(periodic_id)
+    assert updated is not None
+    assert updated["interval_str"] == "3 days"
+    assert updated["interval_spec"] == {"years": 0, "months": 0, "days": 3, "hours": 0, "minutes": 0, "seconds": 0}
+    assert updated["description"] == "Every third day check"
+    assert datetime.fromisoformat(updated["target_time"]) > now + timedelta(days=1)
+    mock_context.job_queue.run_once.assert_called_once()
 
 
 @pytest.mark.asyncio

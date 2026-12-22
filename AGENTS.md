@@ -220,6 +220,15 @@ Managed by `MemoryManager` (same schema, validation, and daily 3-file backup rot
   Description: <Comprehensive instruction detailing what to say or check periodically>
   </SCHEDULE:periodic>
   ```
+- `<SCHEDULE:reschedule:id>`: Moves, postpones, or updates an active scheduled timer without canceling it:
+  ```text
+  <SCHEDULE:reschedule:sched_...>
+  Time: <new execution time: ISO datetime, HH:MM, or relative offset>
+  Description: <optional replacement description; omit to keep the existing one>
+  [Interval: <optional new periodic recurrence interval>]
+  </SCHEDULE:reschedule:sched_...>
+  ```
+  Updates `target_time` (for periodic schedules, advances past-now values by the interval), optional description/interval, and reschedules the JobQueue job under the same ID. Trigger text asking to move/postpone/reschedule an existing reminder maps here; the prompt forbids implementing moves as cancel-only.
 - `<SCHEDULE:cancel:id>` or `<SCHEDULE:cancel>id</SCHEDULE:cancel>`: Cancels an active scheduled timer by ID.
 - `<FORGET>`: Clears or updates permanent memory entries upon user request. Accompanied by in-character confirmation text:
   ```text

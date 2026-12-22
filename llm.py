@@ -126,6 +126,9 @@ _LEFTOVER_BLOCK_RE = re.compile(
     r"|<GENERATE_VIDEO\s*>[\s\S]*?(?:</GENERATE_VIDEO\s*>|\Z)"
     r"|</?GENERATE_VIDEO[^>]*>"
     r"|<REACTION:\s*[^:>]+(?::\d+)?\s*>"
+    r"|<SCHEDULE:(?:oneshot|periodic|reschedule|update|modify)[^>]*>"
+    r"[\s\S]*?(?:</SCHEDULE(?::[^>]*)?>|\Z)"
+    r"|<SCHEDULE:cancel[^>]*>(?:[\s\S]*?</SCHEDULE:cancel>)?"
     r"|<SCHEDULE:[^>]*>"
     r"|</SCHEDULE(?::[^>]*)?>",
     re.IGNORECASE,
@@ -1206,33 +1209,16 @@ class LLMClient:
         return text.strip(), desc
 
     def _extract_schedule(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Extracts <SCHEDULE:oneshot>...</SCHEDULE:oneshot>, <SCHEDULE:periodic>...</SCHEDULE:periodic>,
-        or <SCHEDULE:cancel:id> block and strips it from text."""
+        """Extracts <SCHEDULE:oneshot>, <SCHEDULE:periodic>, <SCHEDULE:reschedule:id>,
+        or <SCHEDULE:cancel:id> blocks and strips them from text."""
         if not text:
             return text, None
 
-        # 1. Check for cancellation tag
-        # e.g. <SCHEDULE:cancel:sched_123> or <SCHEDULE:cancel>sched_123</SCHEDULE:cancel>
-        cancel_pat = r"<SCHEDULE:cancel(?::\s*([^>]+))?>(?:([\s\S]*?)</SCHEDULE:cancel>)?"
-        cancel_match = re.search(cancel_pat, text, re.IGNORECASE)
-        if cancel_match:
-            sched_id = (cancel_match.group(1) or cancel_match.group(2) or "").strip()
-            text_cleaned = re.sub(cancel_pat, "", text, flags=re.IGNORECASE).strip()
-            if sched_id:
-                return text_cleaned, {"action": "cancel", "schedule_id": sched_id}
-
-        # 2. Check for creation tag
-        # e.g. <SCHEDULE:(oneshot|periodic)>...</SCHEDULE:(oneshot|periodic)>
-        create_pat = r"<SCHEDULE:(oneshot|periodic)>([\s\S]*?)(?:</SCHEDULE:(?:oneshot|periodic)>|</SCHEDULE>|$)"
-        create_match = re.search(create_pat, text, re.IGNORECASE)
-        if create_match:
-            sched_type = create_match.group(1).lower()
-            block = create_match.group(2)
-            text_cleaned = re.sub(create_pat, "", text, flags=re.IGNORECASE).strip()
-
+        def parse_fields(block: str) -> Dict[str, str]:
             time_val = ""
             interval_val = ""
             start_val = ""
+            body_id = ""
             desc_lines: List[str] = []
             current_key = None
 
@@ -1240,7 +1226,10 @@ class LLMClient:
                 line_s = line.strip()
                 if not line_s:
                     continue
-                if re.match(r"^Time:\s*", line_s, re.IGNORECASE):
+                if re.match(r"^(?:Schedule\s+)?ID:\s*", line_s, re.IGNORECASE):
+                    body_id = re.sub(r"^(?:Schedule\s+)?ID:\s*", "", line_s, flags=re.IGNORECASE).strip()
+                    current_key = None
+                elif re.match(r"^Time:\s*", line_s, re.IGNORECASE):
                     time_val = re.sub(r"^Time:\s*", "", line_s, flags=re.IGNORECASE).strip()
                     current_key = "time"
                 elif re.match(r"^Interval:\s*", line_s, re.IGNORECASE):
@@ -1255,17 +1244,63 @@ class LLMClient:
                 elif current_key == "desc":
                     desc_lines.append(line_s)
 
-            desc_val = " ".join([l for l in desc_lines if l]).strip()
-
-            spec = {
-                "action": "create",
-                "type": sched_type,
+            return {
+                "id": body_id,
                 "time": time_val,
                 "interval": interval_val,
                 "start": start_val,
-                "description": desc_val,
+                "description": " ".join([l for l in desc_lines if l]).strip(),
             }
-            return text_cleaned, spec
+
+        # 1. Check for reschedule/update tag
+        # e.g. <SCHEDULE:reschedule:sched_123>...fields...</SCHEDULE:reschedule:sched_123>
+        resched_pat = (
+            r"<SCHEDULE:(?:reschedule|update|modify)(?::\s*([^>\s]+))?\s*>"
+            r"([\s\S]*?)"
+            r"(?:</SCHEDULE:(?:reschedule|update|modify)(?::\s*[^>]*)?>|</SCHEDULE>|$)"
+        )
+        resched_match = re.search(resched_pat, text, re.IGNORECASE)
+        if resched_match:
+            fields = parse_fields(resched_match.group(2))
+            sched_id = ((resched_match.group(1) or "").strip() or fields["id"]).strip()
+            text_cleaned = re.sub(resched_pat, "", text, flags=re.IGNORECASE).strip()
+            if sched_id:
+                return text_cleaned, {
+                    "action": "reschedule",
+                    "schedule_id": sched_id,
+                    "time": fields["time"],
+                    "interval": fields["interval"],
+                    "start": fields["start"],
+                    "description": fields["description"],
+                }
+            return text_cleaned, None
+
+        # 2. Check for cancellation tag
+        # e.g. <SCHEDULE:cancel:sched_123> or <SCHEDULE:cancel>sched_123</SCHEDULE:cancel>
+        cancel_pat = r"<SCHEDULE:cancel(?::\s*([^>]+))?>(?:([\s\S]*?)</SCHEDULE:cancel>)?"
+        cancel_match = re.search(cancel_pat, text, re.IGNORECASE)
+        if cancel_match:
+            sched_id = (cancel_match.group(1) or cancel_match.group(2) or "").strip()
+            text_cleaned = re.sub(cancel_pat, "", text, flags=re.IGNORECASE).strip()
+            if sched_id:
+                return text_cleaned, {"action": "cancel", "schedule_id": sched_id}
+
+        # 3. Check for creation tag
+        # e.g. <SCHEDULE:(oneshot|periodic)>...</SCHEDULE:(oneshot|periodic)>
+        create_pat = r"<SCHEDULE:(oneshot|periodic)>([\s\S]*?)(?:</SCHEDULE:(?:oneshot|periodic)>|</SCHEDULE>|$)"
+        create_match = re.search(create_pat, text, re.IGNORECASE)
+        if create_match:
+            sched_type = create_match.group(1).lower()
+            fields = parse_fields(create_match.group(2))
+            text_cleaned = re.sub(create_pat, "", text, flags=re.IGNORECASE).strip()
+            return text_cleaned, {
+                "action": "create",
+                "type": sched_type,
+                "time": fields["time"],
+                "interval": fields["interval"],
+                "start": fields["start"],
+                "description": fields["description"],
+            }
 
         return text.strip(), None
 
@@ -1517,11 +1552,21 @@ Start: <optional first execution time 'YYYY-MM-DD HH:MM:SS' or relative offset>
 Description: <Comprehensive instruction detailing what to say or check periodically>
 </SCHEDULE:periodic>
 
-3. To cancel an active scheduled reminder or task (refer to the IDs in [Active Scheduled Reminders & Tasks]):
+3. To move, reschedule, postpone, or modify an active scheduled reminder or task (refer to the IDs in [Active Scheduled Reminders & Tasks]):
+Use the exact schedule_id from [Active Scheduled Reminders & Tasks] and output:
+<SCHEDULE:reschedule:schedule_id>
+Time: <new execution time: ISO datetime 'YYYY-MM-DD HH:MM:SS', time 'HH:MM', or relative offset e.g. '+1 day', '+2h', 'in 30m'>
+Description: <optional updated task description; omit to keep the existing description unchanged>
+</SCHEDULE:reschedule:schedule_id>
+For periodic schedules, you may also include an Interval: field to change the recurrence interval.
+When moving an existing reminder to another day, preserve its original time of day (use the Due/Next time shown above and add the requested days) unless the user specifies a different time. Use the Current Time below to compute an absolute datetime when needed. Example: if Due is 2026-12-21T21:55:00+01:00 and the user asks to move it to tomorrow, output Time: 2026-12-22 21:55:00.
+NEVER cancel an existing schedule when the user asks to move/postpone/reschedule/change it — use <SCHEDULE:reschedule:schedule_id> so the reminder is preserved and re-timed.
+
+4. To cancel an active scheduled reminder or task (refer to the IDs in [Active Scheduled Reminders & Tasks]):
 Output:
 <SCHEDULE:cancel:schedule_id>
 
-IMPORTANT: In the SAME turn, write your normal in-character reply to the user confirming that you scheduled or canceled the reminder! Never leave the reply empty when scheduling or canceling.
+IMPORTANT: In the SAME turn, write your normal in-character reply to the user confirming that you scheduled, rescheduled, or canceled the reminder! Never leave the reply empty when scheduling, rescheduling, or canceling.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Time:', 'Interval:', 'Start:', 'Description:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
 
 
@@ -1570,7 +1615,7 @@ CRITICAL PROTOCOL RULE: You MUST always keep the exact tag names '<WEB_SEARCH:..
 
         output_rules = """[Output Rules]
 - You MUST select EXACTLY ONE primary action per turn: Output '<NO_REPLY>', OR output a single '<REACTION:emoji>', OR write a short text reply, OR emit a single '<GENERATE_IMAGE>' or '<GENERATE_VIDEO>' action. DO NOT combine a text reply and an emoji reaction in the same response.
-- When scheduling or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
+- When scheduling, rescheduling, or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
 - When clearing or updating memory via `<FORGET>`, you MUST provide an in-character text confirmation in addition to the `<FORGET>` block.
 - When creating a poll via `<POLL>`, you may include an introductory in-character text message in addition to the `<POLL>` block.
 - PROTOCOL KEYWORDS RULE: When using special protocol tags (<GENERATE_IMAGE>, <GENERATE_VIDEO>, <FETCH_IMAGE:...>, <SCHEDULE:...>, <POLL>, <FORGET>, <WEB_SEARCH:...>, <FETCH_URL:...>), all tag names and field labels ('Prompt:', 'Caption:', 'Status:', 'Source:', 'Mode:', 'Duration:', 'Ratio:', 'Reference Images:', 'Reference Videos:', 'Reference Audios:', 'Time:', 'Interval:', 'Start:', 'Description:', 'Question:', 'Options:', 'Facts to Discard:', 'Facts to Update:', 'Dynamics to Discard:', 'Jokes to Discard:', 'Topic:', 'Content:') MUST strictly remain in English verbatim. NEVER translate protocol tags or field labels into the conversation language.

@@ -2544,6 +2544,60 @@ class BotHandlers:
                     self.schedule_reply_job(context, sched_entry)
                     logger.info("Registered and scheduled reply job: %s (type=%s, target=%s)", sched_entry["id"], sched_type, sched_entry["target_time"])
 
+                elif action == "reschedule":
+                    sched_id = schedule_spec.get("schedule_id", "").strip()
+                    existing = self.state.get_scheduled_reply(sched_id) if sched_id else None
+                    if not existing:
+                        logger.warning("Cannot reschedule schedule '%s': not found", sched_id)
+                    else:
+                        now = self.state.get_current_time()
+                        tz = self.state.get_tzinfo()
+                        sched_type = existing.get("type", "oneshot")
+                        updates: Dict[str, Any] = {}
+
+                        interval_str = (schedule_spec.get("interval") or "").strip()
+                        new_interval_rd = None
+                        if sched_type == "periodic" and interval_str:
+                            new_interval_rd = parse_interval_relativedelta(interval_str, min_seconds=60)
+                            if new_interval_rd is not None:
+                                updates["interval_str"] = interval_str
+                                updates["interval_spec"] = serialize_interval(new_interval_rd)
+                            else:
+                                logger.warning("Unparseable reschedule interval '%s' for schedule '%s'", interval_str, sched_id)
+
+                        time_str = (schedule_spec.get("time") or schedule_spec.get("start") or "").strip()
+                        if time_str:
+                            target_dt = parse_schedule_time(time_str, tz, now)
+                            if target_dt is None:
+                                logger.warning("Unparseable reschedule time '%s' for schedule '%s'", time_str, sched_id)
+                            else:
+                                if target_dt <= now:
+                                    if sched_type == "periodic":
+                                        advance_rd = new_interval_rd
+                                        if advance_rd is None:
+                                            if existing.get("interval_spec"):
+                                                advance_rd = deserialize_interval(existing.get("interval_spec"))
+                                            else:
+                                                advance_rd = parse_interval_relativedelta(existing.get("interval_str", ""), min_seconds=60) or relativedelta(days=1)
+                                        while target_dt <= now:
+                                            target_dt += advance_rd
+                                    else:
+                                        target_dt = now + relativedelta(seconds=60)
+                                updates["target_time"] = target_dt.isoformat()
+
+                        desc = schedule_spec.get("description", "").strip()
+                        if desc:
+                            updates["description"] = desc
+
+                        if updates:
+                            self.state.update_scheduled_reply(sched_id, updates)
+                            updated_entry = self.state.get_scheduled_reply(sched_id)
+                            if updated_entry:
+                                self.schedule_reply_job(context, updated_entry)
+                            logger.info("Rescheduled scheduled reply '%s': %s", sched_id, updates)
+                        else:
+                            logger.warning("No valid reschedule updates for schedule '%s'", sched_id)
+
                 elif action == "cancel":
                     sched_id = schedule_spec.get("schedule_id", "").strip()
                     if sched_id:
