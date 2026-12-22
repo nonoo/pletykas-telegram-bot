@@ -70,6 +70,8 @@ Managed by `StateManager` via atomic temporary file replacement (`os.replace`):
   "timezone": "Europe/Budapest",
   "talkativeness": 5,
   "cooldown_sec": 3,
+  "video_duration": 6,
+  "video_ratio": "16:9",
   "debug": false,
   "nicknames": [
     "pletyi",
@@ -91,6 +93,7 @@ Managed by `StateManager` via atomic temporary file replacement (`os.replace`):
 }
 ```
 - `spontaneous_messages`: Periodic revival timer (`min_hours` to `max_hours`). Whenever a Telegram message arrives in the group, a new random timestamp is rolled and rescheduled to reset the revival window. The scheduled timestamp (`next_fire_time`) is persisted in state and resumes on restart.
+- `video_duration` / `video_ratio`: Persisted default video output settings used when the model omits `Duration:`/`Ratio:`: whole seconds 4-30 (default `6`) and aspect ratio `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, or `21:9` (default `16:9`). Adjusted via `/video_duration [4-30]` and `/video_ratio [ratio]`; read at evaluation/request time so changes apply without restart. Invalid legacy values fall back to defaults.
 - `deep_archive_days`: Age in days after which hot **facts** are demoted to the deep store during curation (`0` disables; adjusted via `/archive_age`). The age basis is `updated_at` (falling back to `created_at`); dynamics and jokes are never age-archived.
 
 ### Chat History (`pletykas-chathistory.json`)
@@ -157,7 +160,7 @@ Managed by `MemoryManager` (same schema, validation, and daily 3-file backup rot
 ### Protocols
 - If `model_api_base` is empty and the model name begins with `gemini`, `gemma`, or `imagen`, `google-genai` SDK is used asynchronously (`client.aio`).
 - Otherwise, requests are routed to OpenAI-compatible `/chat/completions`, `/images/generations`, and `/images/edits`.
-- Video generation/editing uses the OpenRouter Video API (`POST /videos` submit, `GET polling_url` poll until terminal status, authenticated download from `unsigned_urls` or `/videos/{id}/content`). Defaults: `MODEL_VIDEO_NAME=meta/muse-video-2`, `MODEL_VIDEO_API_BASE=https://openrouter.ai/api/v1` (primary key fallback via `MODEL_VIDEO_API_KEY`), `MODEL_VIDEO_DURATION=6` (4-30), `MODEL_VIDEO_RATIO=16:9`, `resolution=720p`. The requesting Telegram user ID is sent as both `safety_identifier` and `user`. Local reference images become JPEG data URLs; local reference videos/audio are normalized with `ffmpeg` (`normalize_video_for_meta`: 24 fps, ratio-matched output size, 4-30 s, H.264 MP4 without audio; `normalize_audio_for_meta`: MP3) before becoming data URLs. `https://` reference URLs pass through; only endpoints on the configured video API origin under `/videos/` are polled/downloaded; data/signed URLs are redacted from debug logs.
+- Video generation/editing uses the OpenRouter Video API (`POST /videos` submit, `GET polling_url` poll until terminal status, authenticated download from `unsigned_urls` or `/videos/{id}/content`). Defaults: `MODEL_VIDEO_NAME=meta/muse-video-2`, `MODEL_VIDEO_API_BASE=https://openrouter.ai/api/v1` (primary key fallback via `MODEL_VIDEO_API_KEY`); duration (4-30) and aspect ratio default to the persisted state settings `video_duration` (6) and `video_ratio` (16:9); `resolution=720p`. The requesting Telegram user ID is sent as both `safety_identifier` and `user`. Local reference images become JPEG data URLs; local reference videos/audio are normalized with `ffmpeg` (`normalize_video_for_meta`: 24 fps, ratio-matched output size, 4-30 s, H.264 MP4 without audio; `normalize_audio_for_meta`: MP3) before becoming data URLs. `https://` reference URLs pass through; only endpoints on the configured video API origin under `/videos/` are polled/downloaded; data/signed URLs are redacted from debug logs.
 - OpenRouter App Attribution: every request to an `openrouter.ai` API base (chat, embeddings, images, video submit/poll/download) carries the app-identification headers `HTTP-Referer: https://github.com/nonoo/pletykas-telegram-bot/` and `X-OpenRouter-Title: Pletykas` (constants in `llm.py`, `_openrouter_app_headers`); non-OpenRouter bases never receive them. No config settings exist for this.
 
 ### Special Protocol Tags
@@ -183,8 +186,8 @@ Managed by `MemoryManager` (same schema, validation, and daily 3-file backup rot
   Status: <Short in-character progress message>
   Source: <message ID | reply | new>
   Mode: <generate | modify>
-  Duration: <optional whole seconds 4-30; defaults to configured 6>
-  Ratio: <optional 16:9 | 9:16 | 1:1 | 4:3 | 3:4 | 21:9; defaults to configured 16:9; vertical/portrait/függőleges/álló maps to 9:16 and horizontal/landscape/vízszintes/fekvő maps to 16:9, enforced from trigger text if the model omits or misreads it>
+  Duration: <optional whole seconds 4-30; defaults to the stored video_duration setting (default 6)>
+  Ratio: <optional 16:9 | 9:16 | 1:1 | 4:3 | 3:4 | 21:9; defaults to the stored video_ratio setting (default 16:9); vertical/portrait/függőleges/álló maps to 9:16 and horizontal/landscape/vízszintes/fekvő maps to 16:9, enforced from trigger text if the model omits or misreads it>
   Reference Images: <optional comma-separated message IDs, 'reply', or https URLs>
   Reference Videos: <optional comma-separated message IDs, 'reply', or https URLs>
   Reference Audios: <optional comma-separated message IDs, 'reply', or https URLs>

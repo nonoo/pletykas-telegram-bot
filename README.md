@@ -14,7 +14,7 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 - **No Consecutive Duplicates**: A text reply that repeats the bot's own previous group message (identical or at least 90% similar after normalization) is suppressed before dispatch, for conversational, scheduled, and spontaneous messages alike.
 - **Debounced Cooldown Timer**: Rapid consecutive messages reset a debounce timer (`cooldown_sec`), batching human chatter into a cohesive context before model evaluation.
 - **Multimodal Image Support**: Ingests photos directly, generates visual descriptions, and supports text-to-image and image-to-image editing using `<GENERATE_IMAGE>`.
-- **Video Generation & Editing**: Supports text-to-video and video editing (`<GENERATE_VIDEO>`) through the OpenRouter Video API, defaulting to `meta/muse-video-2` with 6-second 16:9 output (overridable per request via `Duration:` and `Ratio:`; natural-language orientation requests such as vertical/portrait/tall or horizontal/landscape/wide map to 9:16 or 16:9 even if the model omits or misreads `Ratio:`); reference images, videos, and audio/voice clips can be attached from replies or stored message IDs (`Reference Images:`, `Reference Videos:`, `Reference Audios:`), with the requesting Telegram user ID sent as `safety_identifier`.
+- **Video Generation & Editing**: Supports text-to-video and video editing (`<GENERATE_VIDEO>`) through the OpenRouter Video API, defaulting to `meta/muse-video-2` with 6-second 16:9 output (stored defaults adjustable via `/video_duration` and `/video_ratio`, and overridable per request via `Duration:` and `Ratio:`; natural-language orientation requests such as vertical/portrait/tall or horizontal/landscape/wide map to 9:16 or 16:9 even if the model omits or misreads `Ratio:`); reference images, videos, and audio/voice clips can be attached from replies or stored message IDs (`Reference Images:`, `Reference Videos:`, `Reference Audios:`), with the requesting Telegram user ID sent as `safety_identifier`.
 - **Generation Progress Notices**: Before starting an image or video generation/edit, the bot posts a short in-character `Status:` message (from the model, with a localized fallback) as a reply to the trigger so the group sees that work has started; the final image/video still carries its own caption. Plain-text progress replies never start generation: if the model omits the `<GENERATE_IMAGE>`/`<GENERATE_VIDEO>` block for an explicit request, the bot retries once and otherwise reports the generation failure in chat; provider, safety, download, and send failures are always reported.
 - **Dynamic Memory Management**: Automatically distills facts, group dynamics, and inside jokes every 20 messages into `pletykas-memory.json` with rolling `.bak` backups.
 - **Two-Tier Memory**: Aging facts are demoted to a deep store (`pletykas-deepmemory.json`); relevant deep entries are recalled automatically by embedding similarity and injected into the prompt only when they clear the relevance threshold.
@@ -29,7 +29,7 @@ An autonomous, multi-modal Telegram group chatbot designed to seamlessly integra
 
 - **Primary Conversational & Vision Model** (`MODEL_NAME`): Default `deepseek-flash` (or Google Gemini/Gemma models). Handles both text conversation and incoming photo interpretation, so it must support multimodal input when photos are used.
 - **Image Generation Model** (`MODEL_IMAGE_NAME`, `MODEL_IMAGE_SIZE`): Default `gemini-3.1-flash-lite-image` (or OpenAI DALL-E / compatible image endpoints), default size `1K`.
-- **Video Generation Model** (`MODEL_VIDEO_NAME`, `MODEL_VIDEO_DURATION`, `MODEL_VIDEO_RATIO`): Defaults to `meta/muse-video-2` through the OpenRouter Video API (`MODEL_VIDEO_API_BASE=https://openrouter.ai/api/v1`), 6 seconds at 16:9 and 720p; `MODEL_VIDEO_API_KEY` falls back to `MODEL_API_KEY`. Requests submit, poll, and download asynchronously. Local video/audio references are normalized with `ffmpeg` to 24 fps 720p-class sizes and MP3 before submission.
+- **Video Generation Model** (`MODEL_VIDEO_NAME`): Defaults to `meta/muse-video-2` through the OpenRouter Video API (`MODEL_VIDEO_API_BASE=https://openrouter.ai/api/v1`), 720p; `MODEL_VIDEO_API_KEY` falls back to `MODEL_API_KEY`. Default duration and aspect ratio are persisted state settings (`video_duration=6` seconds, `video_ratio=16:9`), adjustable at runtime via `/video_duration` and `/video_ratio`. Requests submit, poll, and download asynchronously. Local video/audio references are normalized with `ffmpeg` to 24 fps 720p-class sizes and MP3 before submission.
 - **Embedding Model** (`MODEL_EMBED_NAME`): OpenAI-compatible `/embeddings` route for deep-memory recall, default `google/gemini-embedding-2`. Falls back to the primary key/base unless `MODEL_EMBED_*` is set. Changing the model, `MODEL_EMBED_DIM`, or the effective base invalidates the sidecar vector cache, which is re-embedded automatically on startup.
 - **OpenRouter App Attribution**: Requests to `openrouter.ai` API bases (chat, vision, embeddings, images, video) carry `HTTP-Referer: https://github.com/nonoo/pletykas-telegram-bot/` and `X-OpenRouter-Title: Pletykas` headers, so usage appears under the app's name in OpenRouter logs and rankings. Non-OpenRouter endpoints never receive them; no settings.
 
@@ -64,8 +64,6 @@ MODEL_IMAGE_THINKING_LEVEL=""
 MODEL_VIDEO_NAME="meta/muse-video-2" # OpenRouter Video API model (requires ffmpeg for local media refs)
 MODEL_VIDEO_API_KEY="" # Empty falls back to MODEL_API_KEY (OpenRouter key for the default base)
 MODEL_VIDEO_API_BASE="https://openrouter.ai/api/v1"
-MODEL_VIDEO_DURATION="6" # Whole seconds, 4-30
-MODEL_VIDEO_RATIO="16:9" # 16:9, 9:16, 1:1, 4:3, 3:4, or 21:9
 
 MODEL_EMBED_NAME="google/gemini-embedding-2" # Deep-memory recall embeddings
 MODEL_EMBED_API_KEY="" # Empty falls back to MODEL_API_KEY
@@ -103,6 +101,8 @@ podman run -d --name pletykas-telegram-bot --env-file config.inc.sh pletykas-tel
 | `/status` | — | Shows active parameters, uncurated message stats, and model settings |
 | `/talkativeness` | `[1-10]` | Views or adjusts autonomous conversation entry frequency |
 | `/cooldown` | `[sec]` | Views or adjusts debounce delay (in seconds; 0 disables) |
+| `/video_duration` | `[4-30]` | Views or adjusts the default video length in seconds (default: `6`) |
+| `/video_ratio` | `[ratio]` | Views or adjusts the default video aspect ratio (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`; default: `16:9`) |
 | `/nicknames` | `[nick1, nick2...]` | Views, sets, or clears comma-separated direct trigger nicknames |
 | `/language` | `[lang]` | Views or updates active conversation language (e.g. `English`, `Hungarian`) |
 | `/timezone` | `[tz]` | Views or sets the IANA timezone (e.g. `Europe/Budapest`) |

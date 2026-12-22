@@ -21,7 +21,6 @@ from PIL import Image
 
 from params import (
     ALLOWED_VIDEO_RATIOS,
-    DEFAULT_VIDEO_DURATION,
     DEFAULT_VIDEO_RATIO,
     VIDEO_MAX_DURATION,
     VIDEO_MIN_DURATION,
@@ -1050,13 +1049,7 @@ class LLMClient:
         return tokens
 
     def _video_defaults(self) -> Tuple[int, str]:
-        default_duration = coerce_video_duration(
-            getattr(self.params, "model_video_duration", DEFAULT_VIDEO_DURATION)
-        )
-        default_ratio = coerce_video_ratio(
-            getattr(self.params, "model_video_ratio", DEFAULT_VIDEO_RATIO)
-        )
-        return default_duration, default_ratio
+        return self.state.get_video_duration(), self.state.get_video_ratio()
 
     def _extract_generate_video(self, text: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Extracts <GENERATE_VIDEO>...</GENERATE_VIDEO> and strips it from text.

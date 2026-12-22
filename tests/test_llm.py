@@ -1831,9 +1831,10 @@ def test_infer_video_ratio_from_text(text, expected):
 
 def test_video_prompt_maps_orientation_and_uses_configured_defaults():
     p = Params()
-    p.model_video_duration = 8
-    p.model_video_ratio = "9:16"
-    client = LLMClient(p, StateManager("test.json"))
+    s = StateManager("test.json")
+    s.set_video_duration(8)
+    s.set_video_ratio("9:16")
+    client = LLMClient(p, s)
 
     static = client._build_static_instructions()
     assert "vertical/portrait/tall" in static
@@ -1870,8 +1871,6 @@ async def test_evaluate_and_reply_appends_correction_instruction():
 
 def test_extract_generate_video():
     p = Params()
-    p.model_video_duration = 6
-    p.model_video_ratio = "16:9"
     client = LLMClient(p, StateManager("test.json"))
 
     text = """Check this out!
@@ -2068,6 +2067,43 @@ async def test_generate_video_submits_polls_and_downloads():
     debug_text = client.state.debug_log.dump()
     assert "VIDEO REQUEST: https://openrouter.ai/api/v1/videos" in debug_text
     assert "signed.example" not in debug_text
+
+
+@pytest.mark.asyncio
+async def test_generate_video_uses_stored_default_settings():
+    p = Params()
+    p.model_api_key = "or-key"
+    s = StateManager("test.json")
+    s.set_video_duration(11)
+    s.set_video_ratio("4:3")
+    client = LLMClient(p, s)
+
+    _, spec = client._extract_generate_video(
+        "<GENERATE_VIDEO>\nPrompt: A stored-default clip\n</GENERATE_VIDEO>"
+    )
+    assert spec["duration"] == 11
+    assert spec["ratio"] == "4:3"
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-stored"
+    content_url = "https://openrouter.ai/api/v1/videos/job-stored/content?index=0"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-stored", "polling_url": polling_url, "status": "pending"}),
+    )
+    done_resp = _video_response(
+        200,
+        json.dumps({"id": "job-stored", "status": "completed", "unsigned_urls": [content_url]}),
+    )
+    session = _video_session(submit_resp, [done_resp], _video_response(200, data=b"mp4-stored"))
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()):
+        result = await client.generate_video("A stored-default clip")
+
+    assert result == b"mp4-stored"
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["duration"] == 11
+    assert payload["aspect_ratio"] == "4:3"
 
 
 @pytest.mark.asyncio

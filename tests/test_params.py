@@ -219,8 +219,6 @@ def test_params_video_defaults_and_fallbacks():
     assert p.model_video_name == "meta/muse-video-2"
     assert p.model_video_api_key == ""
     assert p.model_video_api_base == "https://openrouter.ai/api/v1"
-    assert p.model_video_duration == 6
-    assert p.model_video_ratio == "16:9"
     p.model_api_key = "main-key"
     assert p.effective_video_api_key == "main-key"
     assert p.effective_video_api_base == "https://openrouter.ai/api/v1"
@@ -240,37 +238,17 @@ def test_params_video_cli_env_options(monkeypatch):
         "--model-video-name", "custom/video-model",
         "--model-video-api-key", "video-key",
         "--model-video-api-base", "https://video.api/v1",
-        "--model-video-duration", "12",
-        "--model-video-ratio", "9:16",
     ])
     assert p.model_video_name == "custom/video-model"
     assert p.effective_video_api_key == "video-key"
     assert p.effective_video_api_base == "https://video.api/v1"
-    assert p.model_video_duration == 12
-    assert p.model_video_ratio == "9:16"
-
-    # Out-of-range duration / unknown ratio fall back to defaults.
-    p.parse([
-        "--bot-token", "t",
-        "--group-chat-id", "-100",
-        "--admin-user-ids", "1",
-        "--model-api-key", "main-key",
-        "--model-video-duration", "99",
-        "--model-video-ratio", "7:5",
-    ])
-    assert p.model_video_duration == 6
-    assert p.model_video_ratio == "16:9"
 
     monkeypatch.setenv("MODEL_VIDEO_NAME", "env/video")
     monkeypatch.setenv("MODEL_VIDEO_API_KEY", "env-video-key")
     monkeypatch.setenv("MODEL_VIDEO_API_BASE", "https://env.video/v1")
-    monkeypatch.setenv("MODEL_VIDEO_DURATION", "8")
-    monkeypatch.setenv("MODEL_VIDEO_RATIO", "1:1")
     p2 = Params()
     p2.parse(["--bot-token", "t", "--group-chat-id", "-100", "--admin-user-ids", "1", "--model-api-key", "k"])
     assert p2.model_video_name == "env/video"
     assert p2.model_video_api_key == "env-video-key"
     assert p2.effective_video_api_key == "env-video-key"
     assert p2.effective_video_api_base == "https://env.video/v1"
-    assert p2.model_video_duration == 8
-    assert p2.model_video_ratio == "1:1"

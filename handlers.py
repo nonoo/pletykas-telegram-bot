@@ -40,7 +40,13 @@ from llm import (
     sanitize_reply_text,
 )
 from memory import MemoryManager, validate_memory_dict
-from params import Params
+from params import (
+    ALLOWED_VIDEO_RATIOS,
+    VIDEO_MAX_DURATION,
+    VIDEO_MIN_DURATION,
+    Params,
+    coerce_video_ratio,
+)
 from state import CHAT_HISTORY_SIZE, StateManager
 
 logger = logging.getLogger(__name__)
@@ -63,6 +69,9 @@ HELP_MESSAGE = """🤖 <b>Pletykas Admin Commands</b>
 /spontaneous_interval [min] [max] - Adjust random timer interval in hours (e.g. /spontaneous_interval 2 4)
 /spontaneous_now - Instantly trigger a spontaneous message or poll to the group
 /scheduled [list|cancel &lt;id&gt;] - View or cancel active scheduled replies and reminders
+<b>Media Generation</b>
+/video_duration [4-30] - View or adjust default video length in seconds
+/video_ratio [ratio] - View or adjust default video aspect ratio (16:9, 9:16, 1:1, 4:3, 3:4, 21:9)
 <b>Prompt</b>
 /prompt - Upload system prompt text file as-is
 /prompt load - Expect a system prompt text file upload to validate and load
@@ -2148,6 +2157,10 @@ class BotHandlers:
         mode = self._normalize_media_mode(video_spec.get("mode", "generate"))
         duration = video_spec.get("duration")
         ratio = video_spec.get("ratio")
+        if duration is None:
+            duration = self.state.get_video_duration()
+        if ratio is None:
+            ratio = self.state.get_video_ratio()
         safety_identifier = ""
         if trigger_entry:
             requester_id = trigger_entry.get("from_user_id")
@@ -3352,6 +3365,8 @@ class BotHandlers:
         nicks_str = ", ".join(nicks) if nicks else "None"
         tl_primary = self.params.model_thinking_level or "off (default)"
         tl_image = self.params.effective_image_thinking_level or "minimal (default)"
+        video_duration = self.state.get_video_duration()
+        video_ratio = self.state.get_video_ratio()
 
         # Scheduled replies stats
         sched_replies = self.state.get_scheduled_replies()
@@ -3400,6 +3415,7 @@ class BotHandlers:
             f"• Models:\n"
             f"  - Primary: <code>{self.params.model_name}</code> (thinking: {tl_primary})\n"
             f"  - Image: <code>{self.params.model_image_name}</code> (size: {self.params.model_image_size}, thinking: {tl_image})\n"
+            f"  - Video: <code>{self.params.model_video_name}</code> (default: {video_duration}s, {video_ratio})\n"
             f"• Stats:\n"
             f"  - Uncurated Messages: {self.state.get_messages_since_last_curation()}/20"
         )
@@ -3442,6 +3458,64 @@ class BotHandlers:
             await update.effective_message.reply_text(f"✅ Cooldown debounce timer updated to: <b>{self.state.get_cooldown_sec()} seconds</b>", parse_mode=ParseMode.HTML)
         except ValueError:
             await update.effective_message.reply_text("❌ Please specify a non-negative integer in seconds (0 disables).")
+
+    async def cmd_video_duration(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_admin(update.effective_user.id if update.effective_user else None):
+            return
+        if update.effective_chat and update.effective_chat.type != "private":
+            return
+
+        args = context.args or []
+        if not args:
+            cur = self.state.get_video_duration()
+            await update.effective_message.reply_text(
+                f"🎬 Default video length is currently: <b>{cur} seconds</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        try:
+            val = int(args[0])
+        except ValueError:
+            val = None
+        if val is None or not (VIDEO_MIN_DURATION <= val <= VIDEO_MAX_DURATION):
+            await update.effective_message.reply_text(
+                f"❌ Please specify an integer between {VIDEO_MIN_DURATION} and {VIDEO_MAX_DURATION} seconds."
+            )
+            return
+        self.state.set_video_duration(val)
+        await update.effective_message.reply_text(
+            f"✅ Default video length updated to: <b>{self.state.get_video_duration()} seconds</b>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def cmd_video_ratio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_admin(update.effective_user.id if update.effective_user else None):
+            return
+        if update.effective_chat and update.effective_chat.type != "private":
+            return
+
+        args = context.args or []
+        if not args:
+            cur = self.state.get_video_ratio()
+            await update.effective_message.reply_text(
+                f"📐 Default video aspect ratio is currently: <b>{cur}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        ratio = coerce_video_ratio(args[0], default="")
+        if not ratio:
+            allowed = ", ".join(ALLOWED_VIDEO_RATIOS)
+            await update.effective_message.reply_text(
+                f"❌ Please specify a supported aspect ratio: {allowed}."
+            )
+            return
+        self.state.set_video_ratio(ratio)
+        await update.effective_message.reply_text(
+            f"✅ Default video aspect ratio updated to: <b>{self.state.get_video_ratio()}</b>",
+            parse_mode=ParseMode.HTML,
+        )
 
     async def cmd_archive_age(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_admin(update.effective_user.id if update.effective_user else None):
@@ -4136,6 +4210,8 @@ class BotHandlers:
         application.add_handler(CommandHandler("status", self.cmd_status))
         application.add_handler(CommandHandler("talkativeness", self.cmd_talkativeness))
         application.add_handler(CommandHandler("cooldown", self.cmd_cooldown))
+        application.add_handler(CommandHandler(["video_duration", "videoduration"], self.cmd_video_duration))
+        application.add_handler(CommandHandler(["video_ratio", "videoratio"], self.cmd_video_ratio))
         application.add_handler(CommandHandler(["archive_age", "archiveage"], self.cmd_archive_age))
         application.add_handler(CommandHandler("language", self.cmd_language))
         application.add_handler(CommandHandler("timezone", self.cmd_timezone))

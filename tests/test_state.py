@@ -162,6 +162,45 @@ def test_state_talkativeness_and_cooldown_clamping():
         assert sm.get_cooldown_sec() == 10
 
 
+def test_state_video_settings():
+    import json
+    with tempfile.TemporaryDirectory() as td:
+        sf = os.path.join(td, "state.json")
+        sm = StateManager(sf)
+        sm.load()
+
+        assert sm.get_video_duration() == 6
+        assert sm.get_video_ratio() == "16:9"
+
+        sm.set_video_duration(12)
+        sm.set_video_ratio("9/16")
+        sm2 = StateManager(sf)
+        sm2.load()
+        assert sm2.get_video_duration() == 12
+        assert sm2.get_video_ratio() == "9:16"
+
+        sm2.set_video_duration(1)
+        assert sm2.get_video_duration() == 4
+        sm2.set_video_duration(99)
+        assert sm2.get_video_duration() == 30
+
+        # Legacy state without the keys falls back to defaults.
+        with open(sf, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "language": "English"}, f)
+        sm3 = StateManager(sf)
+        sm3.load()
+        assert sm3.get_video_duration() == 6
+        assert sm3.get_video_ratio() == "16:9"
+
+        # Invalid stored values fall back to defaults.
+        with open(sf, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "video_duration": "abc", "video_ratio": "7:5"}, f)
+        sm4 = StateManager(sf)
+        sm4.load()
+        assert sm4.get_video_duration() == 6
+        assert sm4.get_video_ratio() == "16:9"
+
+
 def test_state_deep_archive_days():
     import json
     with tempfile.TemporaryDirectory() as td:

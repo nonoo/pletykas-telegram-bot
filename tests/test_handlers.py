@@ -243,6 +243,14 @@ async def test_admin_commands_private_chat(test_setup):
     await handlers.cmd_cooldown(mock_update, mock_context)
     assert s.get_cooldown_sec() == 10
 
+    # /video_duration and /video_ratio
+    mock_context.args = ["12"]
+    await handlers.cmd_video_duration(mock_update, mock_context)
+    assert s.get_video_duration() == 12
+    mock_context.args = ["9:16"]
+    await handlers.cmd_video_ratio(mock_update, mock_context)
+    assert s.get_video_ratio() == "9:16"
+
     # /language
     mock_context.args = ["English"]
     await handlers.cmd_language(mock_update, mock_context)
@@ -3903,6 +3911,8 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
         "reply_to_msg_id": 8101,
         "reply_to_user_name": "Pletykas",
     })
+    s.set_video_duration(11)
+    s.set_video_ratio("1:1")
     image_spec = {
         "prompt": "Edit @Video1 so the computer keeps its shape",
         "caption": "Kész, megtartja a formáját.",
@@ -3921,6 +3931,8 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
     mock_gen.assert_awaited_once()
     gen_kwargs = mock_gen.call_args.kwargs
     assert gen_kwargs["mode"] == "modify"
+    assert gen_kwargs["duration"] == 11
+    assert gen_kwargs["ratio"] == "1:1"
     assert gen_kwargs["prompt"] == "Edit @Video1 so the computer keeps its shape"
     assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
     assert gen_kwargs["safety_identifier"] == "133687316"
@@ -4504,6 +4516,56 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     assert voice_entry["media_type"] == "audio"
     assert voice_entry["media_file_id"] == "incoming-voice-file"
     assert voice_entry["text"] == "[Voice message 3s] @pletykas_bot use this voice"
+
+
+@pytest.mark.asyncio
+async def test_video_setting_commands_validate_and_show_in_status(test_setup):
+    p, s, m, llm, handlers = test_setup
+    from handlers import HELP_MESSAGE
+
+    mock_update = MagicMock()
+    mock_update.effective_chat = MagicMock(type="private")
+    mock_update.effective_user = MagicMock(id=p.admin_user_ids[0])
+    mock_msg = MagicMock()
+    mock_msg.reply_text = AsyncMock()
+    mock_update.effective_message = mock_msg
+    mock_context = MagicMock()
+
+    mock_context.args = []
+    await handlers.cmd_video_duration(mock_update, mock_context)
+    assert "6 seconds" in mock_msg.reply_text.call_args[0][0]
+    await handlers.cmd_video_ratio(mock_update, mock_context)
+    assert "16:9" in mock_msg.reply_text.call_args[0][0]
+
+    mock_context.args = ["3"]
+    await handlers.cmd_video_duration(mock_update, mock_context)
+    assert "between 4 and 30" in mock_msg.reply_text.call_args[0][0]
+    assert s.get_video_duration() == 6
+
+    mock_context.args = ["abc"]
+    await handlers.cmd_video_duration(mock_update, mock_context)
+    assert "between 4 and 30" in mock_msg.reply_text.call_args[0][0]
+
+    mock_context.args = ["12"]
+    await handlers.cmd_video_duration(mock_update, mock_context)
+    assert s.get_video_duration() == 12
+    assert "12 seconds" in mock_msg.reply_text.call_args[0][0]
+
+    mock_context.args = ["7:5"]
+    await handlers.cmd_video_ratio(mock_update, mock_context)
+    assert "supported aspect ratio" in mock_msg.reply_text.call_args[0][0]
+    assert s.get_video_ratio() == "16:9"
+
+    mock_context.args = ["9/16"]
+    await handlers.cmd_video_ratio(mock_update, mock_context)
+    assert s.get_video_ratio() == "9:16"
+
+    await handlers.cmd_status(mock_update, mock_context)
+    status = mock_msg.reply_text.call_args[0][0]
+    assert "Video:" in status
+    assert "default: 12s, 9:16" in status
+    assert "/video_duration" in HELP_MESSAGE
+    assert "/video_ratio" in HELP_MESSAGE
 
 
 def test_help_message_uses_only_supported_html_tags():

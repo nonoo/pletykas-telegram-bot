@@ -11,6 +11,14 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import zoneinfo
 
 from debuglog import DebugLog
+from params import (
+    DEFAULT_VIDEO_DURATION,
+    DEFAULT_VIDEO_RATIO,
+    VIDEO_MAX_DURATION,
+    VIDEO_MIN_DURATION,
+    coerce_video_duration,
+    coerce_video_ratio,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +95,8 @@ class StateManager:
             "timezone": "UTC",
             "talkativeness": 5,
             "cooldown_sec": 3,
+            "video_duration": DEFAULT_VIDEO_DURATION,
+            "video_ratio": DEFAULT_VIDEO_RATIO,
             "deep_archive_days": 3,
             "debug": False,
             "nicknames": ["pletyi", "pletyo"],
@@ -498,6 +508,26 @@ class StateManager:
     def set_cooldown_sec(self, sec: int) -> None:
         clamped = max(0, int(sec))
         self.data["cooldown_sec"] = clamped
+        self.save()
+
+    # Video Generation Defaults
+    def get_video_duration(self) -> int:
+        """Default video length in whole seconds when a request omits Duration."""
+        return coerce_video_duration(
+            self.data.get("video_duration"), DEFAULT_VIDEO_DURATION
+        )
+
+    def set_video_duration(self, seconds: int) -> None:
+        clamped = max(VIDEO_MIN_DURATION, min(VIDEO_MAX_DURATION, int(seconds)))
+        self.data["video_duration"] = clamped
+        self.save()
+
+    def get_video_ratio(self) -> str:
+        """Default video aspect ratio when a request omits Ratio."""
+        return coerce_video_ratio(self.data.get("video_ratio"), DEFAULT_VIDEO_RATIO)
+
+    def set_video_ratio(self, ratio: str) -> None:
+        self.data["video_ratio"] = coerce_video_ratio(ratio, DEFAULT_VIDEO_RATIO)
         self.save()
 
     # Deep Memory Archive Age

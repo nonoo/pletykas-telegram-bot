@@ -71,8 +71,6 @@ class Params:
         self.model_video_name: str = DEFAULT_VIDEO_MODEL_NAME
         self.model_video_api_key: str = ""
         self.model_video_api_base: str = DEFAULT_VIDEO_API_BASE
-        self.model_video_duration: int = DEFAULT_VIDEO_DURATION
-        self.model_video_ratio: str = DEFAULT_VIDEO_RATIO
 
         # Embedding model for deep-memory retrieval (OpenAI-compatible /embeddings route)
         self.model_embed_name: str = "google/gemini-embedding-2"
@@ -259,19 +257,6 @@ class Params:
             default=os.environ.get("MODEL_VIDEO_API_BASE", DEFAULT_VIDEO_API_BASE),
             help=f"Base URL for video model API (default: {DEFAULT_VIDEO_API_BASE})",
         )
-        parser.add_argument(
-            "--model-video-duration",
-            dest="model_video_duration",
-            default=os.environ.get("MODEL_VIDEO_DURATION", str(DEFAULT_VIDEO_DURATION)),
-            help="Default video duration in whole seconds (4-30, default: 6)",
-        )
-        parser.add_argument(
-            "--model-video-ratio",
-            dest="model_video_ratio",
-            default=os.environ.get("MODEL_VIDEO_RATIO", DEFAULT_VIDEO_RATIO),
-            help="Default video aspect ratio (default: 16:9)",
-        )
-
         # Embedding model (deep-memory retrieval)
         parser.add_argument(
             "--model-embed-name",
@@ -345,8 +330,6 @@ class Params:
         self.model_video_name = parsed_args.model_video_name.strip() or DEFAULT_VIDEO_MODEL_NAME
         self.model_video_api_key = parsed_args.model_video_api_key.strip()
         self.model_video_api_base = parsed_args.model_video_api_base.strip()
-        self.model_video_duration = coerce_video_duration(parsed_args.model_video_duration)
-        self.model_video_ratio = coerce_video_ratio(parsed_args.model_video_ratio)
         self.model_embed_name = parsed_args.model_embed_name.strip()
         self.model_embed_api_key = parsed_args.model_embed_api_key.strip()
         self.model_embed_api_base = parsed_args.model_embed_api_base.strip()
