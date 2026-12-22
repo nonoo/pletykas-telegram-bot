@@ -433,7 +433,8 @@ async def normalize_video_for_meta_with_audio_info(
             target_duration = VIDEO_MAX_DURATION
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,"
+            f"setpts=PTS-STARTPTS"
         )
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -441,6 +442,7 @@ async def normalize_video_for_meta_with_audio_info(
             "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
             "-pix_fmt", "yuv420p",
+            "-af", "asetpts=PTS-STARTPTS",
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart", out_path,
         ]

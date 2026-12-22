@@ -2133,6 +2133,8 @@ async def test_normalize_video_for_meta_preserves_audio_and_constraints():
     vf = captured_cmd[captured_cmd.index("-vf") + 1]
     assert "scale=720:1280" in vf
     assert "fps=24" in vf
+    assert "setpts=PTS-STARTPTS" in vf
+    assert captured_cmd[captured_cmd.index("-af") + 1] == "asetpts=PTS-STARTPTS"
 
 
 @pytest.mark.asyncio
