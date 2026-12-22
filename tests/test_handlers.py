@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from deepmem import DeepMemoryIndex
-from handlers import BotHandlers, _compute_archive_candidates, is_repeated_message, normalize_message_text
+from handlers import BotHandlers, _compute_archive_candidates, _detect_requested_media_kind, is_repeated_message, normalize_message_text
 from llm import LLMClient, ImageSafetyBlockedError, VideoSafetyBlockedError
 from memory import MemoryManager
 from params import Params
@@ -4282,6 +4282,113 @@ async def test_video_safety_block_replies_in_character(test_setup):
     assert mock_bot.send_message.await_count == 2
     assert "🎥" in mock_bot.send_message.await_args_list[0].kwargs["text"]
     assert "safety filter" in mock_bot.send_message.call_args.kwargs["text"]
+
+
+def test_detect_requested_media_kind():
+    cases = [
+        ("pletyi generalj videot, betlehemes jelenet", "video"),
+        ("csinálj egy videót a macskáról", "video"),
+        ("animate this photo", "video"),
+        ("generate an image of a cat", "image"),
+        ("csinálj egy képet a kutyáról", "image"),
+        ("szerkeszd ezt a képet", "image"),
+        ("miért nem jön a videó?", None),
+        ("csinálok egy videót", None),
+        ("szia hogy vagy?", None),
+    ]
+    for text, expected in cases:
+        assert _detect_requested_media_kind(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_video_request_without_protocol_block_retries_then_generates(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7301)
+    sent_video.video = MagicMock(file_id="generated-video-file")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7300))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 9301,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi generalj videot, betlehemes jelenet",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    video_spec = {
+        "type": "video",
+        "prompt": "A nativity scene",
+        "caption": "Megszületett a kis Jézus! 🎄",
+        "status": "Készítem a betlehemes videót...",
+        "source": "new",
+        "mode": "generate",
+        "duration": 6,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+    llm_eval = AsyncMock(side_effect=[
+        ("Jön a videó, egy pillanat!", None, None, None),
+        (None, None, video_spec, None),
+    ])
+
+    with patch.object(llm, "evaluate_and_reply", llm_eval), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
+         patch.object(llm, "generate_video", AsyncMock(return_value=b"mp4-bytes")):
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=9301
+        )
+
+    assert llm_eval.await_count == 2
+    correction = llm_eval.await_args_list[1].kwargs["correction_instruction"]
+    assert "<GENERATE_VIDEO>" in correction
+    mock_bot.send_video.assert_awaited_once()
+    # Only the Status message is sent; the first fake progress text is discarded.
+    assert mock_bot.send_message.await_count == 1
+    assert "Készítem a betlehemes videót" in mock_bot.send_message.await_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_video_request_without_protocol_block_reports_failure_after_retry(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    mock_bot.send_video = AsyncMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7401))
+    mock_context = MagicMock(bot=mock_bot)
+    s.set_language("Hungarian")
+
+    s.append_chat_message({
+        "id": 9302,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi generalj videot, betlehemes jelenet",
+        "media_type": "none",
+        "media_b64": None,
+    })
+    llm_eval = AsyncMock(side_effect=[
+        ("Jön a betlehemes, egy pillanat és megszületik a kis Jézus 🎄", None, None, None),
+        ("Jön a betlehemes, egy pillanat...", None, None, None),
+    ])
+
+    with patch.object(llm, "evaluate_and_reply", llm_eval), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")):
+        await handlers._execute_evaluation(
+            mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=9302
+        )
+
+    assert llm_eval.await_count == 2
+    mock_bot.send_video.assert_not_awaited()
+    mock_bot.send_message.assert_awaited_once()
+    sent_text = mock_bot.send_message.await_args.kwargs["text"]
+    assert "Nem sikerült elindítani a videógenerálást" in sent_text
+    assert "Jön a betlehemes" not in sent_text
+    assert "GENERATION FAILURE" in s.debug_log.dump()
 
 
 @pytest.mark.asyncio

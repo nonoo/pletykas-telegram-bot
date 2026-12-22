@@ -1839,6 +1839,33 @@ def test_video_prompt_maps_orientation_and_uses_configured_defaults():
     assert "vertical/portrait/tall" in static
     assert "horizontal/landscape/wide" in static
     assert "configured defaults (8 seconds, 9:16)" in static
+    assert static.count("plain-text reply does NOT start any generation") == 2
+    assert "A plain-text reply never triggers image or video generation" in static
+
+
+@pytest.mark.asyncio
+async def test_evaluate_and_reply_appends_correction_instruction():
+    p = Params()
+    p.model_name = "small-model"
+    p.model_api_base = "https://example.com/api/v1"
+    p.model_api_key = "k"
+    client = LLMClient(p, StateManager("test.json"))
+    call = AsyncMock(return_value=("Szia!", 10, 5))
+
+    with patch.object(client, "_call_openai_compatible", call):
+        text, reaction, media_spec, schedule_spec = await client.evaluate_and_reply(
+            system_prompt="sys",
+            memory_context="mem",
+            transcript="trans",
+            bot_username="pletykas_bot",
+            is_direct_trigger=True,
+            correction_instruction="MUST output <GENERATE_VIDEO> now",
+        )
+
+    assert text == "Szia!"
+    prompt = call.call_args.kwargs["messages"][1]["content"]
+    assert "[Correction Required]" in prompt
+    assert "MUST output <GENERATE_VIDEO> now" in prompt
 
 
 def test_extract_generate_video():

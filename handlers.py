@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -167,6 +168,45 @@ def normalize_message_text(text: str) -> str:
     """Normalizes message text for consecutive-duplicate detection (tags, entities, whitespace, case)."""
     plain = html.unescape(_HTML_TAG_PATTERN.sub(" ", text or ""))
     return _WHITESPACE_PATTERN.sub(" ", plain).strip().casefold()
+
+
+_MEDIA_GENERATION_VERB_RE = re.compile(
+    r"\b(?:"
+    r"general(?:j|d|jatok|jal|jak)?|"
+    r"csinal(?:j|d|jatok|jal|jak)?|"
+    r"keszit(?:s|sd|setek)?|"
+    r"gyart(?:s|sd|satok|setek)?|"
+    r"krealj(?:atok)?|"
+    r"szerkesz\w*|"
+    r"modosits(?:d|atok)?|"
+    r"rajzol(?:j|d|jatok)?|"
+    r"turn\b|"
+    r"generate\w*|make|create|render\w*|edit\w*|modify\w*|draw\w*|produce\w*"
+    r")\b"
+)
+_ANIMATION_VERB_RE = re.compile(
+    r"\b(?:animat\w*|animal\w*|mozditsd\s+meg|mozgasd\s+meg|elevenitsd\s+meg)\b"
+)
+_VIDEO_MEDIA_WORD_RE = re.compile(r"\bvideo\w*\b")
+_IMAGE_MEDIA_WORD_RE = re.compile(
+    r"\b(?:kep(?:et|e|ek(?:et|bol|rol|re|hez|nek)?|re|bol|rol|hez|nek|ig)?"
+    r"|fenykep\w*|foto\w*|image\w*|photo\w*|picture\w*|pics?)\b"
+)
+
+
+def _detect_requested_media_kind(text: str) -> Optional[str]:
+    """Returns 'video' or 'image' when `text` explicitly asks to generate/edit that media."""
+    if not text:
+        return None
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    normalized = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    has_verb = bool(_MEDIA_GENERATION_VERB_RE.search(normalized))
+    has_animation = bool(_ANIMATION_VERB_RE.search(normalized))
+    if _VIDEO_MEDIA_WORD_RE.search(normalized) or has_animation:
+        return "video" if (has_verb or has_animation) else None
+    if _IMAGE_MEDIA_WORD_RE.search(normalized) and has_verb:
+        return "image"
+    return None
 
 
 def is_repeated_message(previous_text: str, candidate_text: str) -> bool:
@@ -2434,8 +2474,11 @@ class BotHandlers:
             image_spec: Optional[Dict[str, Any]] = None
             img_desc = ""
             schedule_spec: Optional[Dict[str, Any]] = None
+            trigger_text = trigger_entry.get("text", "") if trigger_entry else ""
 
-            async def _invoke_llm() -> Tuple[
+            async def _invoke_llm(
+                correction_instruction: Optional[str] = None,
+            ) -> Tuple[
                 Optional[str],
                 Optional[Tuple[str, Optional[int]]],
                 Optional[Dict[str, Any]],
@@ -2458,6 +2501,7 @@ class BotHandlers:
                         caption=user_caption,
                         image_id=str(photo_entry.get("id")) if photo_entry.get("id") is not None else None,
                         photo_resolver=self._resolve_photo_bytes_by_id,
+                        correction_instruction=correction_instruction,
                     )
                 # Standard conversational evaluation
                 recall_query = self._build_recall_query(trigger_entry)
@@ -2473,6 +2517,7 @@ class BotHandlers:
                     is_direct_trigger=is_direct_trigger,
                     talkativeness=talkativeness,
                     photo_resolver=self._resolve_photo_bytes_by_id,
+                    correction_instruction=correction_instruction,
                 )
                 return text, rxn, img, "", sched
 
@@ -2485,6 +2530,79 @@ class BotHandlers:
                 # the error fallback apologizes to the group.
                 logger.warning("Model evaluation timed out (%s); retrying once", e)
                 reply_text, reaction, image_spec, img_desc, schedule_spec = await _invoke_llm()
+
+            # Explicit media-generation requests must yield a matching protocol block. Models
+            # sometimes emit only a plain-text "one moment" acknowledgement; retry once with a
+            # correction, then report the failure instead of silently pretending generation started.
+            expected_media_kind = (
+                _detect_requested_media_kind(trigger_text) if is_direct_trigger else None
+            )
+
+            def _matches_expected_media(kind: Optional[str]) -> bool:
+                if not image_spec or kind is None:
+                    return False
+                return (image_spec.get("type") or "image") == kind
+
+            if expected_media_kind and not _matches_expected_media(expected_media_kind):
+                logger.warning(
+                    "Model response to explicit %s request omitted a valid <GENERATE_%s> block; retrying once",
+                    expected_media_kind,
+                    expected_media_kind.upper(),
+                )
+                correction = (
+                    f"Your previous response did not contain a valid "
+                    f"<GENERATE_{expected_media_kind.upper()}> block, even though the user explicitly "
+                    f"asked you to generate or edit a {expected_media_kind}. No generation was started. "
+                    f"You MUST now output the complete <GENERATE_{expected_media_kind.upper()}> block "
+                    "using the exact required English field labels. Do NOT reply with only a plain-text "
+                    "acknowledgement or progress message; put the progress message in the Status: field "
+                    "and the final message in the Caption: field."
+                )
+                try:
+                    reply_text, reaction, image_spec, img_desc, schedule_spec = await _invoke_llm(correction)
+                except Exception as e:
+                    logger.error("Retry for explicit %s generation failed: %s", expected_media_kind, e)
+                    reply_text, reaction, image_spec, img_desc, schedule_spec = None, None, None, "", None
+
+                if not _matches_expected_media(expected_media_kind):
+                    logger.error(
+                        "Model still omitted a valid <GENERATE_%s> block after retry; reporting generation failure",
+                        expected_media_kind.upper(),
+                    )
+                    self._log_debug_group_msg(
+                        "GENERATION FAILURE",
+                        f"Chat ID: {chat_id} | Trigger msg ID: {trigger_msg_id}\n"
+                        f"Expected media: {expected_media_kind}\n"
+                        f"Model omitted <GENERATE_{expected_media_kind.upper()}> even after retry.\n"
+                        f"Last response: {(reply_text or '')[:300]}",
+                    )
+                    lang = self.state.get_language().lower()
+                    hungarian = "hungarian" in lang or "magyar" in lang
+                    if hungarian:
+                        if expected_media_kind == "video":
+                            reply_text = (
+                                "Nem sikerült elindítani a videógenerálást: a modell nem küldött "
+                                "érvényes videókészítési parancsot. Próbáld újra kérni. 🎥❌"
+                            )
+                        else:
+                            reply_text = (
+                                "Nem sikerült elindítani a képgenerálást: a modell nem küldött "
+                                "érvényes képkészítési parancsot. Próbáld újra kérni. 🎨❌"
+                            )
+                    else:
+                        if expected_media_kind == "video":
+                            reply_text = (
+                                "I couldn't start the video generation: the model did not return a "
+                                "valid video generation command. Please try asking again. 🎥❌"
+                            )
+                        else:
+                            reply_text = (
+                                "I couldn't start the image generation: the model did not return a "
+                                "valid image generation command. Please try asking again. 🎨❌"
+                            )
+                    reaction = None
+                    image_spec = None
+                    schedule_spec = None
 
             # Enrich photo entry with visual description if not already enriched
             if photo_entry and img_desc and ("[Photo: " not in photo_entry.get("text", "")):
@@ -2776,7 +2894,6 @@ class BotHandlers:
             if reply_text:
                 reply_text, forget_spec = self.llm.extract_forget(reply_text)
 
-            trigger_text = trigger_entry.get("text", "") if trigger_entry else ""
             sender_name = trigger_entry.get("from_user_name", "") if trigger_entry else ""
             bot_first = getattr(context.bot, "first_name", None) if context.bot else None
             bot_display_name = bot_first if isinstance(bot_first, str) else "Pletykas"

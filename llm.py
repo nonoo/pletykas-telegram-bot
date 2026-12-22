@@ -1488,6 +1488,7 @@ Source: <message ID of the image the user asks to edit, 'reply' if the trigger m
 Mode: <'modify' only when changing an existing image, or 'generate' when creating a new or regenerated image>
 </GENERATE_IMAGE>
 Rules:
+- MANDATORY: Whenever the user asks you to generate or edit an image, you MUST output the complete <GENERATE_IMAGE> block in this turn. NEVER reply with only plain text such as "one moment" or "készítem" — a plain-text reply does NOT start any generation. Put the progress notice only in the Status: field and the final message in the Caption: field.
 - Always include a short Status line: it is sent to Telegram immediately before generation begins so users see that work has started. Keep it in character, in the chat language, and distinct from the final Caption.
 - Use Mode: modify and set Source to the referenced image's message ID (or 'reply' when the trigger is a reply to that photo) ONLY when the user asks to edit/change that existing image. Keep the existing image as the base and describe only the changes in Prompt.
 - Use Mode: generate with Source: new for a completely new image, and whenever the user asks to regenerate/redo/start over, rewrite your prompt, or make a fresh/different image (even if earlier images exist in the transcript). Do NOT set Source to a previous image merely because one exists.
@@ -1512,6 +1513,7 @@ Reference Videos: <optional comma-separated message IDs or 'reply' for videos to
 Reference Audios: <optional comma-separated message IDs or 'reply' for audio/voice clips to use as references>
 </GENERATE_VIDEO>
 Rules:
+- MANDATORY: Whenever the user asks you to generate or edit a video, you MUST output the complete <GENERATE_VIDEO> block in this turn. NEVER reply with only plain text such as "one moment", "jön a videó", or "készítem" — a plain-text reply does NOT start any generation. Put the progress notice only in the Status: field and the final message in the Caption: field.
 - Always include a short Status line: it is sent to Telegram immediately before generation begins so users see that work has started. Keep it in character, in the chat language, and distinct from the final Caption.
 - Use Mode: modify and set Source to the referenced video's message ID (or 'reply' when the trigger replies to that video, or the trigger itself is that video) ONLY when the user asks to edit/change that existing video. Describe only the changes in Prompt and refer to the source video as @Video1.
 - Use Mode: generate with Source: new for a completely new video, including animating/using an existing image as a reference; put the image in Reference Images (use 'reply' when the trigger is a photo or replies to that photo, or its message ID if the user refers to an earlier photo). Do not set Source to a photo for any video request.
@@ -1615,6 +1617,7 @@ CRITICAL PROTOCOL RULE: You MUST always keep the exact tag names '<WEB_SEARCH:..
 
         output_rules = """[Output Rules]
 - You MUST select EXACTLY ONE primary action per turn: Output '<NO_REPLY>', OR output a single '<REACTION:emoji>', OR write a short text reply, OR emit a single '<GENERATE_IMAGE>' or '<GENERATE_VIDEO>' action. DO NOT combine a text reply and an emoji reaction in the same response.
+- A plain-text reply never triggers image or video generation: whenever the user asks to generate/edit media, you MUST emit the complete `<GENERATE_IMAGE>` or `<GENERATE_VIDEO>` block. Never reply with only a "one moment" or progress text.
 - When scheduling, rescheduling, or canceling a reminder via `<SCHEDULE:...>`, you MUST provide an in-character text confirmation in addition to the `<SCHEDULE:...>` block.
 - When clearing or updating memory via `<FORGET>`, you MUST provide an in-character text confirmation in addition to the `<FORGET>` block.
 - When creating a poll via `<POLL>`, you may include an introductory in-character text message in addition to the `<POLL>` block.
@@ -1726,6 +1729,7 @@ Timezone: {timezone_str}
         talkativeness: int = 5,
         image_bytes: Optional[bytes] = None,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
+        correction_instruction: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """Evaluates conversation and produces in-character text, emoji reaction, and/or image/video generation spec."""
         static_instructions = self._build_static_instructions()
@@ -1733,6 +1737,8 @@ Timezone: {timezone_str}
         primary_prompt = self._build_user_content_prompt(
             memory_context, transcript, static_instructions, trigger_instruction
         )
+        if correction_instruction:
+            primary_prompt += f"\n\n[Correction Required]\n{correction_instruction}"
 
         model_name = self.params.model_name
         api_key = self.params.model_api_key
@@ -1900,6 +1906,7 @@ Timezone: {timezone_str}
         caption: str,
         image_id: Optional[str] = None,
         photo_resolver: Optional[Callable[[str], Optional[bytes]]] = None,
+        correction_instruction: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[str, Optional[int]]], Optional[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
         """Dispatches photo to the primary multimodal model to generate a reply, reaction, media spec, visual description, and schedule spec."""
         model_name = self.params.model_name
@@ -1913,6 +1920,8 @@ Timezone: {timezone_str}
         prompt = self._build_image_evaluation_prompt(
             memory_context, transcript, caption, static_instructions, trigger_instruction
         )
+        if correction_instruction:
+            prompt += f"\n\n[Correction Required]\n{correction_instruction}"
 
         logger.info("Interpreting image using model '%s'...", model_name)
         resp_text, _, _ = await self._call_vision_model(
