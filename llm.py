@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -309,12 +310,110 @@ async def _probe_media_duration(path: str) -> Optional[float]:
     return duration if duration > 0 else None
 
 
+def select_video_aspect_ratio(
+    width: Any, height: Any, rotation: Any = 0
+) -> Optional[str]:
+    """Maps display dimensions to the nearest supported Muse Video ratio."""
+    try:
+        w = int(width)
+        h = int(height)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    try:
+        degrees = int(round(float(rotation or 0)))
+    except (TypeError, ValueError):
+        degrees = 0
+    if abs(degrees) % 180 == 90:
+        w, h = h, w
+    source_aspect = w / float(h)
+    best_ratio = None
+    best_distance = None
+    for ratio, (target_w, target_h) in VIDEO_OUTPUT_SIZES.items():
+        target_aspect = target_w / float(target_h)
+        distance = abs(math.log(source_aspect / target_aspect))
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_ratio = ratio
+    return best_ratio
+
+
+async def probe_video_aspect_ratio(video_bytes: bytes) -> Optional[str]:
+    """Probes a local reference video's display aspect ratio (rotation-aware)."""
+    if not shutil.which("ffprobe"):
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, "input.bin")
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+        try:
+            rc, out, _ = await _run_ffmpeg_command(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries",
+                    "stream=width,height:stream_side_data=rotation:stream_tags=rotate",
+                    "-of", "json", in_path,
+                ],
+                timeout=30,
+            )
+        except VideoGenerationError:
+            return None
+        if rc != 0:
+            return None
+        try:
+            payload = json.loads(out.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        streams = payload.get("streams") if isinstance(payload, dict) else None
+        if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+            return None
+        stream = streams[0]
+        rotation = None
+        side_data = stream.get("side_data_list")
+        if isinstance(side_data, list):
+            for entry in side_data:
+                if isinstance(entry, dict) and entry.get("rotation") is not None:
+                    rotation = entry.get("rotation")
+                    break
+        if rotation is None:
+            tags = stream.get("tags")
+            if isinstance(tags, dict):
+                rotation = tags.get("rotate")
+        return select_video_aspect_ratio(stream.get("width"), stream.get("height"), rotation)
+
+
+async def _probe_media_has_audio(path: str) -> bool:
+    if not shutil.which("ffprobe"):
+        return False
+    try:
+        rc, out, _ = await _run_ffmpeg_command(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=index", "-of", "csv=p=0", path,
+            ],
+            timeout=30,
+        )
+    except VideoGenerationError:
+        return False
+    return rc == 0 and bool(out.decode("utf-8", errors="replace").strip())
+
+
 async def normalize_video_for_meta(video_bytes: bytes, ratio: str) -> bytes:
     """Converts a local video reference to Muse Video 2 input constraints.
 
-    Output is MP4 (H.264, no audio) at 24 fps, sized for the requested aspect ratio,
-    with rotation applied to pixels and duration clamped to 4..30 seconds.
+    Output is MP4 (H.264 video, AAC audio when present in the source) at 24 fps,
+    sized for the requested aspect ratio, with rotation applied to pixels and
+    duration clamped to 4..30 seconds. The source audio track is preserved.
     """
+    data, _ = await normalize_video_for_meta_with_audio_info(video_bytes, ratio)
+    return data
+
+
+async def normalize_video_for_meta_with_audio_info(
+    video_bytes: bytes, ratio: str
+) -> Tuple[bytes, bool]:
+    """Normalizes a video reference and reports whether the output has audio."""
     if not shutil.which("ffmpeg"):
         raise VideoGenerationError("ffmpeg is required to prepare reference videos")
     width, height = VIDEO_OUTPUT_SIZES.get(ratio, VIDEO_OUTPUT_SIZES[DEFAULT_VIDEO_RATIO])
@@ -339,15 +438,19 @@ async def normalize_video_for_meta(video_bytes: bytes, ratio: str) -> bytes:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             *loop_args, "-i", in_path, "-t", f"{target_duration:.3f}",
+            "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-            "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", out_path,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", out_path,
         ]
         rc, _, err = await _run_ffmpeg_command(cmd)
         if rc != 0 or not os.path.exists(out_path):
             preview = err.decode("utf-8", errors="replace")[-300:]
             raise VideoGenerationError(f"failed to prepare reference video: {preview}")
+        has_audio = await _probe_media_has_audio(out_path)
         with open(out_path, "rb") as f:
-            return f.read()
+            return f.read(), has_audio
 
 
 async def normalize_audio_for_meta(audio_bytes: bytes) -> bytes:
@@ -2279,14 +2382,35 @@ Timezone: {timezone_str}
             return [LLMClient._redact_video_debug(item) for item in value]
         return value
 
+    def _append_video_audio_keep_lines(self, prompt: str, video_indices: List[int]) -> str:
+        """Appends ``Keep @VideoN's original audio unchanged.`` for videos with audio."""
+        text = prompt or ""
+        additions: List[str] = []
+        for index in video_indices:
+            tag = f"@Video{index}"
+            pattern = (
+                rf"keep\s+{re.escape(tag)}(?!\d)(?:['’]s)?\s+"
+                r"original\s+audio\s+unchanged"
+            )
+            if not re.search(pattern, text, re.IGNORECASE):
+                additions.append(f"Keep {tag}'s original audio unchanged.")
+        if not additions:
+            return text
+        base = text.rstrip()
+        return f"{base}\n" + "\n".join(additions) if base else "\n".join(additions)
+
     async def _build_video_reference_entries(
         self,
         reference_images: Optional[List[Union[bytes, str]]],
         reference_videos: Optional[List[Union[bytes, str]]],
         reference_audios: Optional[List[Union[bytes, str]]],
         ratio: str,
-    ) -> List[Dict[str, Any]]:
-        """Converts reference media into OpenRouter input_references entries."""
+    ) -> Tuple[List[Dict[str, Any]], List[int]]:
+        """Converts reference media into OpenRouter input_references entries.
+
+        Returns the entries and the 1-based @VideoN indices of local reference
+        videos whose normalized output contains an audio track.
+        """
         images = [item for item in (reference_images or []) if item]
         videos = [item for item in (reference_videos or []) if item]
         audios = [item for item in (reference_audios or []) if item]
@@ -2301,6 +2425,7 @@ Timezone: {timezone_str}
             audios = audios[:VIDEO_MAX_REFERENCE_AUDIOS]
 
         entries: List[Dict[str, Any]] = []
+        video_audio_indices: List[int] = []
         for item in images:
             if isinstance(item, str):
                 if not item.lower().startswith("https://"):
@@ -2311,13 +2436,17 @@ Timezone: {timezone_str}
                 url = f"data:image/jpeg;base64,{base64.b64encode(compressed).decode('utf-8')}"
             entries.append({"type": "image_url", "image_url": {"url": url}})
 
-        for item in videos:
+        for video_index, item in enumerate(videos, start=1):
             if isinstance(item, str):
                 if not item.lower().startswith("https://"):
                     raise VideoGenerationError("Reference video URLs must use https://")
                 url = item
             else:
-                normalized = await normalize_video_for_meta(bytes(item), ratio)
+                normalized, has_audio = await normalize_video_for_meta_with_audio_info(
+                    bytes(item), ratio
+                )
+                if has_audio:
+                    video_audio_indices.append(video_index)
                 url = f"data:video/mp4;base64,{base64.b64encode(normalized).decode('utf-8')}"
             entries.append({"type": "video_url", "video_url": {"url": url}})
 
@@ -2331,7 +2460,7 @@ Timezone: {timezone_str}
                 url = f"data:audio/mpeg;base64,{base64.b64encode(normalized).decode('utf-8')}"
             entries.append({"type": "audio_url", "audio_url": {"url": url}})
 
-        return entries
+        return entries, video_audio_indices
 
     async def generate_video(
         self,
@@ -2396,15 +2525,32 @@ Timezone: {timezone_str}
             if ratio is not None
             else default_ratio
         )
+        reference_ratio = None
+        videos = [item for item in (reference_videos or []) if item]
+        for item in videos[:VIDEO_MAX_REFERENCE_VIDEOS]:
+            if isinstance(item, str):
+                continue
+            reference_ratio = await probe_video_aspect_ratio(bytes(item))
+            if reference_ratio:
+                break
+        if reference_ratio:
+            if reference_ratio != ratio_value:
+                logger.info(
+                    "Using reference video aspect ratio %s instead of requested %s",
+                    reference_ratio,
+                    ratio_value,
+                )
+            ratio_value = reference_ratio
         mode_value = (mode or "").strip().lower()
         is_modify = mode_value in (
             "modify", "edit", "editing", "change", "alter", "modification"
         ) or mode_value.startswith(("modif", "edit", "chang", "alter"))
         task = "edit" if is_modify else "generate"
 
-        references = await self._build_video_reference_entries(
+        references, video_audio_indices = await self._build_video_reference_entries(
             reference_images, reference_videos, reference_audios, ratio_value
         )
+        prompt = self._append_video_audio_keep_lines(prompt, video_audio_indices)
         payload: Dict[str, Any] = {
             "model": video_name,
             "prompt": prompt,

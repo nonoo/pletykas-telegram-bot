@@ -13,7 +13,10 @@ from llm import (
     VideoSafetyBlockedError,
     compress_image,
     infer_video_ratio_from_text,
+    normalize_video_for_meta_with_audio_info,
+    probe_video_aspect_ratio,
     sanitize_reply_text,
+    select_video_aspect_ratio,
 )
 from params import Params
 from state import StateManager
@@ -1829,6 +1832,39 @@ def test_infer_video_ratio_from_text(text, expected):
     assert infer_video_ratio_from_text(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("width", "height", "rotation", "expected"),
+    [
+        (1920, 1080, 0, "16:9"),
+        (1080, 1920, 0, "9:16"),
+        (640, 480, 0, "4:3"),
+        (480, 640, 0, "3:4"),
+        (1080, 1080, 0, "1:1"),
+        (2560, 1080, 0, "21:9"),
+        (1920, 1080, 90, "9:16"),
+        (1920, 1080, -270, "9:16"),
+        (640, 480, 180, "4:3"),
+        (0, 1080, 0, None),
+    ],
+)
+def test_select_video_aspect_ratio(width, height, rotation, expected):
+    assert select_video_aspect_ratio(width, height, rotation) == expected
+
+
+@pytest.mark.asyncio
+async def test_probe_video_aspect_ratio_uses_display_rotation():
+    payload = json.dumps({
+        "streams": [{
+            "width": 320,
+            "height": 240,
+            "side_data_list": [{"rotation": 90}],
+        }]
+    }).encode()
+    with patch("llm.shutil.which", return_value="/usr/bin/ffprobe"), \
+         patch("llm._run_ffmpeg_command", AsyncMock(return_value=(0, payload, b""))):
+        assert await probe_video_aspect_ratio(b"rotated-video") == "3:4"
+
+
 def test_video_prompt_maps_orientation_and_uses_configured_defaults():
     p = Params()
     s = StateManager("test.json")
@@ -2070,6 +2106,36 @@ async def test_generate_video_submits_polls_and_downloads():
 
 
 @pytest.mark.asyncio
+async def test_normalize_video_for_meta_preserves_audio_and_constraints():
+    captured_cmd = []
+
+    async def fake_run_ffmpeg(cmd, timeout=90):
+        if cmd[0] == "ffprobe":
+            return 0, b"0\n", b""
+        captured_cmd.extend(cmd)
+        with open(cmd[-1], "wb") as f:
+            f.write(b"normalized-video")
+        return 0, b"", b""
+
+    with patch("llm.shutil.which", return_value="/usr/bin/ffmpeg"), \
+         patch("llm._probe_media_duration", AsyncMock(return_value=10.0)), \
+         patch("llm._run_ffmpeg_command", side_effect=fake_run_ffmpeg):
+        result, has_audio = await normalize_video_for_meta_with_audio_info(
+            b"source-video", "9:16"
+        )
+
+    assert result == b"normalized-video"
+    assert has_audio is True
+    assert "-an" not in captured_cmd
+    assert captured_cmd[captured_cmd.index("-map") + 1] == "0:v:0"
+    assert "0:a:0?" in captured_cmd
+    assert captured_cmd[captured_cmd.index("-c:a") + 1] == "aac"
+    vf = captured_cmd[captured_cmd.index("-vf") + 1]
+    assert "scale=720:1280" in vf
+    assert "fps=24" in vf
+
+
+@pytest.mark.asyncio
 async def test_generate_video_uses_stored_default_settings():
     p = Params()
     p.model_api_key = "or-key"
@@ -2127,7 +2193,8 @@ async def test_generate_video_overrides_and_reference_media():
     image_bytes = _tiny_png("red")
     with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
          patch("llm.asyncio.sleep", AsyncMock()), \
-         patch("llm.normalize_video_for_meta", AsyncMock(return_value=b"norm-video")) as mock_norm_v, \
+         patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="4:3")) as mock_probe_v, \
+         patch("llm.normalize_video_for_meta_with_audio_info", AsyncMock(return_value=(b"norm-video", True))) as mock_norm_v, \
          patch("llm.normalize_audio_for_meta", AsyncMock(return_value=b"norm-audio")) as mock_norm_a:
         result = await client.generate_video(
             "Edit @Video1 with @Image1 and @Audio1",
@@ -2141,12 +2208,17 @@ async def test_generate_video_overrides_and_reference_media():
         )
 
     assert result == b"edited-mp4"
-    mock_norm_v.assert_awaited_once_with(b"raw-video", "9:16")
+    mock_probe_v.assert_awaited_once_with(b"raw-video")
+    mock_norm_v.assert_awaited_once_with(b"raw-video", "4:3")
     mock_norm_a.assert_awaited_once_with(b"raw-audio")
     payload = session.post.call_args.kwargs["json"]
     assert payload["duration"] == 12
-    assert payload["aspect_ratio"] == "9:16"
+    assert payload["aspect_ratio"] == "4:3"
     assert payload["task"] == "edit"
+    assert payload["prompt"] == (
+        "Edit @Video1 with @Image1 and @Audio1\n"
+        "Keep @Video1's original audio unchanged."
+    )
     refs = payload["input_references"]
     assert [r["type"] for r in refs] == ["image_url", "video_url", "audio_url"]
     assert refs[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
@@ -2160,6 +2232,48 @@ async def test_generate_video_overrides_and_reference_media():
     assert "<data URL" in debug_text
     assert video_b64 not in debug_text
     assert audio_b64 not in debug_text
+
+
+@pytest.mark.asyncio
+async def test_generate_video_adds_audio_keep_line_only_for_videos_with_audio():
+    p = Params()
+    p.model_api_key = "or-key"
+    client = LLMClient(p, StateManager("test.json"))
+
+    polling_url = "https://openrouter.ai/api/v1/videos/job-audio-refs"
+    content_url = "https://openrouter.ai/api/v1/videos/job-audio-refs/content?index=0"
+    submit_resp = _video_response(
+        202,
+        json.dumps({"id": "job-audio-refs", "polling_url": polling_url, "status": "pending"}),
+    )
+    done_resp = _video_response(
+        200,
+        json.dumps({
+            "id": "job-audio-refs",
+            "status": "completed",
+            "unsigned_urls": [content_url],
+        }),
+    )
+    session = _video_session(submit_resp, [done_resp], _video_response(200, data=b"mp4"))
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
+         patch("llm.asyncio.sleep", AsyncMock()), \
+         patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="16:9")), \
+         patch(
+             "llm.normalize_video_for_meta_with_audio_info",
+             AsyncMock(side_effect=[(b"norm-video-1", True), (b"norm-video-2", False)]),
+         ):
+        await client.generate_video(
+            "Use @Video1 and @Video2",
+            reference_videos=[b"video-with-audio", b"silent-video"],
+        )
+
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["aspect_ratio"] == "16:9"
+    assert payload["prompt"] == (
+        "Use @Video1 and @Video2\n"
+        "Keep @Video1's original audio unchanged."
+    )
 
 
 @pytest.mark.asyncio
