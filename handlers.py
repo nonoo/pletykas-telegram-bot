@@ -21,7 +21,7 @@ from dateutil import parser as dateutil_parser
 from dateutil.relativedelta import relativedelta
 
 from telegram import ReactionTypeEmoji, Update
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ChatAction, FileSizeLimit, ParseMode
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -170,6 +170,8 @@ REPLY_PHOTO_CACHE_SIZE = 8
 REPLY_AV_CACHE_SIZE = 8
 # In-memory LRU for downloaded/generated media bytes, keyed "<kind>:<message_id>".
 MEDIA_BYTES_CACHE_SIZE = 8
+# Standard Telegram Bot API getFile/download limit; larger files require a local Bot API server.
+TELEGRAM_DOWNLOAD_LIMIT_BYTES = int(FileSizeLimit.FILESIZE_DOWNLOAD)
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 _WHITESPACE_PATTERN = re.compile(r"\s+")
 
@@ -1755,6 +1757,13 @@ class BotHandlers:
         except Exception as e:
             logger.warning("Failed to download replied-to photo %s: %s", key, e)
 
+    @staticmethod
+    def _coerce_media_file_size(value: Any) -> Optional[int]:
+        """Returns a non-negative integer file size from Telegram objects, else None."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value if value >= 0 else None
+
     def _cache_replied_av(self, message: Any) -> None:
         """Caches metadata of a replied-to video/audio message outside the history window.
 
@@ -1782,6 +1791,9 @@ class BotHandlers:
                     "id": key,
                     "media_type": "video",
                     "media_file_id": file_id,
+                    "media_file_size": self._coerce_media_file_size(
+                        getattr(media_video, "file_size", None)
+                    ),
                     "text": label,
                 }
         if entry is None:
@@ -1795,6 +1807,9 @@ class BotHandlers:
                         "id": key,
                         "media_type": "audio",
                         "media_file_id": file_id,
+                        "media_file_size": self._coerce_media_file_size(
+                            getattr(voice, "file_size", None)
+                        ),
                         "text": f"[Voice message {dur}s]",
                     }
             elif audio is not None:
@@ -1805,6 +1820,9 @@ class BotHandlers:
                         "id": key,
                         "media_type": "audio",
                         "media_file_id": file_id,
+                        "media_file_size": self._coerce_media_file_size(
+                            getattr(audio, "file_size", None)
+                        ),
                         "text": f"[Audio: {fname}]",
                     }
         if entry is None:
@@ -1916,18 +1934,24 @@ class BotHandlers:
             current = str(entry.get("reply_to_msg_id") or "").strip()
         return None
 
+    @staticmethod
+    def _is_telegram_too_large_error(message: str) -> bool:
+        lower = str(message or "").lower()
+        return "too big" in lower or "too large" in lower
+
     async def _resolve_media_entry_bytes(
         self,
         context: ContextTypes.DEFAULT_TYPE,
         entry: Optional[Dict[str, Any]],
         kind: str,
-    ) -> Optional[bytes]:
+    ) -> Tuple[Optional[bytes], str]:
+        """Returns (bytes, error_reason) for a stored or cached media entry."""
         if not entry:
-            return None
+            return None, "media entry not found"
         entry_id = str(entry.get("id") or "").strip()
         cached = self._cached_media_bytes(kind, entry_id)
         if cached is not None:
-            return cached
+            return cached, ""
         b64 = entry.get("media_b64")
         if b64:
             try:
@@ -1936,9 +1960,17 @@ class BotHandlers:
                 data = None
             if data:
                 self._cache_media_bytes(kind, entry_id, data)
-                return data
+                return data, ""
+            return None, "stored media data is invalid"
         file_id = entry.get("media_file_id")
         if isinstance(file_id, str) and file_id:
+            file_size = self._coerce_media_file_size(entry.get("media_file_size"))
+            if file_size is not None and file_size > TELEGRAM_DOWNLOAD_LIMIT_BYTES:
+                limit_mb = TELEGRAM_DOWNLOAD_LIMIT_BYTES // 1_000_000
+                return None, (
+                    f"file is too large for the Telegram Bot API download "
+                    f"({file_size / 1_000_000:.1f} MB > {limit_mb} MB limit)"
+                )
             try:
                 file_obj = await context.bot.get_file(file_id)
                 buf = io.BytesIO()
@@ -1946,12 +1978,14 @@ class BotHandlers:
                 data = buf.getvalue()
                 if data:
                     self._cache_media_bytes(kind, entry_id, data)
-                    return data
+                    return data, ""
+                return None, "Telegram returned an empty file"
             except Exception as e:
                 logger.warning(
                     "Failed to download %s media for message %s: %s", kind, entry_id, e
                 )
-        return None
+                return None, str(e) or type(e).__name__
+        return None, "no downloadable media reference is stored"
 
     @staticmethod
     def _is_media_url_token(token: str) -> bool:
@@ -2023,15 +2057,15 @@ class BotHandlers:
         seen_urls: set = set()
         mode_key = self._normalize_media_mode(mode)
 
-        async def add_entry(kind: str, entry: Optional[Dict[str, Any]]) -> bool:
+        async def add_entry(kind: str, entry: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
             if not entry:
-                return False
+                return False, ""
             entry_id = str(entry.get("id") or "").strip()
             if entry_id and entry_id in seen_ids[kind]:
-                return True
-            data = await self._resolve_media_entry_bytes(context, entry, kind)
+                return True, ""
+            data, reason = await self._resolve_media_entry_bytes(context, entry, kind)
             if data is None:
-                return False
+                return False, reason
             if kind == "image":
                 ref_images.append(data)
             elif kind == "video":
@@ -2040,20 +2074,20 @@ class BotHandlers:
                 ref_audios.append(data)
             if entry_id:
                 seen_ids[kind].add(entry_id)
-            return True
+            return True, ""
 
-        async def add_token(kind: str, token: str) -> bool:
+        async def add_token(kind: str, token: str) -> Tuple[bool, str]:
             token_s = str(token or "").strip()
             if not token_s:
-                return True
+                return True, ""
             lower = token_s.lower()
             if lower in ("new", "none", "-"):
-                return True
+                return True, ""
             if self._is_media_url_token(token_s):
                 if not lower.startswith("https://"):
-                    return False
+                    return False, "URL must use https://"
                 if token_s in seen_urls:
-                    return True
+                    return True, ""
                 seen_urls.add(token_s)
                 if kind == "image":
                     ref_images.append(token_s)
@@ -2061,7 +2095,7 @@ class BotHandlers:
                     ref_videos.append(token_s)
                 else:
                     ref_audios.append(token_s)
-                return True
+                return True, ""
             if kind == "image":
                 return await add_entry(
                     "image", self._resolve_photo_entry_by_token(token_s, photo_entry, trigger_entry)
@@ -2097,10 +2131,12 @@ class BotHandlers:
                 if source_entry is not None:
                     source_kind = self._entry_media_kind(source_entry)
                     if source_kind:
-                        if await add_entry(source_kind, source_entry):
+                        ok, reason = await add_entry(source_kind, source_entry)
+                        if ok:
                             source_found = True
                         else:
-                            errors.append(f"source {source_kind} bytes are unavailable")
+                            detail = f": {reason}" if reason else ""
+                            errors.append(f"source {source_kind} bytes are unavailable{detail}")
                             source_found = True
                     else:
                         logger.warning("Video Source '%s' resolved to a non-media message", source)
@@ -2126,20 +2162,30 @@ class BotHandlers:
                 fallback_entry = photo_entry
             if fallback_entry is not None:
                 fallback_kind = self._entry_media_kind(fallback_entry)
-                if fallback_kind in ("video", "image") and await add_entry(fallback_kind, fallback_entry):
-                    source_found = True
-            if not source_found:
+                if fallback_kind in ("video", "image"):
+                    ok, reason = await add_entry(fallback_kind, fallback_entry)
+                    if ok:
+                        source_found = True
+                    elif reason:
+                        errors.append(f"source {fallback_kind} bytes are unavailable: {reason}")
+            if not source_found and not errors:
                 errors.append("no source video or image is available for modification")
 
         for token in video_spec.get("reference_images") or []:
-            if not await add_token("image", token):
-                errors.append(f"reference image '{token}' is not available")
+            ok, reason = await add_token("image", token)
+            if not ok:
+                detail = f": {reason}" if reason else ""
+                errors.append(f"reference image '{token}' is not available{detail}")
         for token in video_spec.get("reference_videos") or []:
-            if not await add_token("video", token):
-                errors.append(f"reference video '{token}' is not available")
+            ok, reason = await add_token("video", token)
+            if not ok:
+                detail = f": {reason}" if reason else ""
+                errors.append(f"reference video '{token}' is not available{detail}")
         for token in video_spec.get("reference_audios") or []:
-            if not await add_token("audio", token):
-                errors.append(f"reference audio '{token}' is not available")
+            ok, reason = await add_token("audio", token)
+            if not ok:
+                detail = f": {reason}" if reason else ""
+                errors.append(f"reference audio '{token}' is not available{detail}")
 
         return ref_images, ref_videos, ref_audios, "; ".join(errors)
 
@@ -2200,8 +2246,43 @@ class BotHandlers:
                 "Skipping video action: %s (mode=%s, source=%s, prompt=%s)",
                 source_error, mode, source, prompt[:60],
             )
+            self._log_debug_group_msg(
+                "VIDEO RESOLUTION FAILURE",
+                f"Chat ID: {chat_id} | Trigger msg ID: {trigger_msg_id}\n"
+                f"Mode: {mode} | Source: {source}\nErrors: {source_error}",
+            )
             lang = self.state.get_language().lower()
-            if "hungarian" in lang or "magyar" in lang:
+            hungarian = "hungarian" in lang or "magyar" in lang
+            limit_mb = TELEGRAM_DOWNLOAD_LIMIT_BYTES // 1_000_000
+            if self._is_telegram_too_large_error(source_error):
+                if hungarian:
+                    return (
+                        f"A videó túl nagy a Telegram Bot API letöltési limitjéhez "
+                        f"(max {limit_mb} MB), ezért nem tudom szerkeszteni. "
+                        "Küldj rövidebb vagy tömörítettebb videót, vagy egy https:// linket. 🎥"
+                    )
+                return (
+                    f"That video is too large for the Telegram Bot API download limit "
+                    f"({limit_mb} MB max), so I can't edit it. "
+                    "Send a shorter/compressed clip or an https:// URL. 🎥"
+                )
+            download_match = re.search(
+                r"(?:bytes are unavailable|is not available): ([^;]+)", source_error
+            )
+            if download_match:
+                detail = self._format_generation_error_detail(
+                    Exception(download_match.group(1).strip()), max_len=200
+                )
+                if hungarian:
+                    return (
+                        f"A hivatkozott videót nem sikerült letölteni a Telegramról: {detail} — "
+                        "próbáld újra vagy küldd el újra. 🎥"
+                    )
+                return (
+                    f"I couldn't download the referenced video from Telegram: {detail} — "
+                    "try again or send it again. 🎥"
+                )
+            if hungarian:
                 return (
                     "Nem találom a videót vagy a hivatkozott médiát — "
                     "válaszolj rá vagy küldd el újra. 🎥"
@@ -2299,6 +2380,7 @@ class BotHandlers:
                 "media_type": "video",
                 "media_b64": None,
                 "media_file_id": file_id,
+                "media_file_size": len(gen_bytes),
             }
             self.state.append_chat_message(video_entry)
             self.state.append_memory_message(video_entry)
@@ -3287,6 +3369,7 @@ class BotHandlers:
         media_type = "none"
         media_b64: Optional[str] = None
         media_file_id: Optional[str] = None
+        media_file_size: Optional[int] = None
         user_text = message.text or message.caption or ""
 
         if message.photo:
@@ -3309,6 +3392,9 @@ class BotHandlers:
             voice_file_id = getattr(message.voice, "file_id", None)
             if isinstance(voice_file_id, str) and voice_file_id:
                 media_file_id = voice_file_id
+            media_file_size = self._coerce_media_file_size(
+                getattr(message.voice, "file_size", None)
+            )
         elif message.audio:
             fname = message.audio.file_name or "audio"
             user_text = f"[Audio: {fname}] {message.caption or ''}".strip()
@@ -3316,6 +3402,9 @@ class BotHandlers:
             audio_file_id = getattr(message.audio, "file_id", None)
             if isinstance(audio_file_id, str) and audio_file_id:
                 media_file_id = audio_file_id
+            media_file_size = self._coerce_media_file_size(
+                getattr(message.audio, "file_size", None)
+            )
         elif message.video:
             dur = message.video.duration or 0
             user_text = f"[Video {dur}s] {message.caption or ''}".strip()
@@ -3323,6 +3412,9 @@ class BotHandlers:
             video_file_id = getattr(message.video, "file_id", None)
             if isinstance(video_file_id, str) and video_file_id:
                 media_file_id = video_file_id
+            media_file_size = self._coerce_media_file_size(
+                getattr(message.video, "file_size", None)
+            )
         elif message.video_note:
             dur = message.video_note.duration or 0
             user_text = f"[Video note {dur}s]"
@@ -3330,6 +3422,9 @@ class BotHandlers:
             note_file_id = getattr(message.video_note, "file_id", None)
             if isinstance(note_file_id, str) and note_file_id:
                 media_file_id = note_file_id
+            media_file_size = self._coerce_media_file_size(
+                getattr(message.video_note, "file_size", None)
+            )
         elif message.document:
             fname = message.document.file_name or "document"
             user_text = f"[Document: {fname}] {message.caption or ''}".strip()
@@ -3369,6 +3464,7 @@ class BotHandlers:
             "media_type": media_type,
             "media_b64": media_b64,
             "media_file_id": media_file_id,
+            "media_file_size": media_file_size,
         }
         self.state.append_chat_message(msg_entry)
         self.state.append_memory_message(msg_entry)

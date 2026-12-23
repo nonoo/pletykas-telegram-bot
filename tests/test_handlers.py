@@ -4102,6 +4102,158 @@ async def test_video_edit_uses_reference_video_duration_when_omitted(test_setup)
 
 
 @pytest.mark.asyncio
+async def test_video_edit_reports_telegram_download_limit_for_oversized_video(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.get_file = AsyncMock(side_effect=AssertionError("oversized video must not be downloaded"))
+    mock_context = MagicMock(bot=mock_bot)
+    s.set_language("Hungarian")
+
+    s.append_chat_message({
+        "id": 69536,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 30s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "oversized-video-file",
+        "media_file_size": 45_000_000,
+    })
+    s.append_chat_message(_photo_history_entry(69537, "red", "[Photo: four men]"))
+    trigger_entry = {
+        "id": 69538,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi szerkeszd at az elobbi videomat",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    s.append_chat_message(trigger_entry)
+    video_spec = {
+        "type": "video",
+        "prompt": "Replace every actor in @Video1 with the four men from @Image1",
+        "caption": "Kész a csere!",
+        "status": "Átszedem a srácokat...",
+        "source": "69536",
+        "mode": "modify",
+        "duration": 30,
+        "ratio": "16:9",
+        "reference_images": ["69537"],
+        "reference_videos": ["69536"],
+        "reference_audios": [],
+    }
+
+    with patch.object(llm, "generate_video", AsyncMock()) as mock_gen:
+        result = await handlers._dispatch_video_action(
+            mock_context, p.group_chat_id, True, 69538, trigger_entry, None, video_spec, None
+        )
+
+    mock_bot.get_file.assert_not_awaited()
+    mock_gen.assert_not_awaited()
+    assert "túl nagy" in result
+    assert "20 MB" in result
+    assert "https://" in result
+    assert "VIDEO RESOLUTION FAILURE" in s.debug_log.dump()
+
+
+@pytest.mark.asyncio
+async def test_video_edit_classifies_telegram_file_too_big_exception(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.get_file = AsyncMock(side_effect=RuntimeError("Bad Request: File is too big"))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 69536,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 30s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "legacy-oversized-video-file",
+    })
+    trigger_entry = {
+        "id": 69538,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi szerkeszd at az elobbi videomat",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    video_spec = {
+        "type": "video",
+        "prompt": "Edit @Video1",
+        "caption": "Kész!",
+        "status": "Dolgozom...",
+        "source": "69536",
+        "mode": "modify",
+        "duration": 30,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+
+    with patch.object(llm, "generate_video", AsyncMock()) as mock_gen:
+        result = await handlers._dispatch_video_action(
+            mock_context, p.group_chat_id, True, 69538, trigger_entry, None, video_spec, None
+        )
+
+    mock_bot.get_file.assert_awaited_once_with("legacy-oversized-video-file")
+    mock_gen.assert_not_awaited()
+    assert "too large" in result
+    assert "20 MB" in result
+
+
+@pytest.mark.asyncio
+async def test_video_edit_reports_generic_download_failure(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.get_file = AsyncMock(side_effect=RuntimeError("Telegram network timeout"))
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 69536,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video 30s]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "network-error-video-file",
+    })
+    trigger_entry = {
+        "id": 69538,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi szerkeszd at az elobbi videomat",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    video_spec = {
+        "type": "video",
+        "prompt": "Edit @Video1",
+        "caption": "Kész!",
+        "status": "Dolgozom...",
+        "source": "69536",
+        "mode": "modify",
+        "duration": 30,
+        "ratio": "16:9",
+        "reference_images": [],
+        "reference_videos": [],
+        "reference_audios": [],
+    }
+
+    with patch.object(llm, "generate_video", AsyncMock()) as mock_gen:
+        result = await handlers._dispatch_video_action(
+            mock_context, p.group_chat_id, True, 69538, trigger_entry, None, video_spec, None
+        )
+
+    mock_gen.assert_not_awaited()
+    assert "couldn't download the referenced video" in result
+    assert "Telegram network timeout" in result
+
+
+@pytest.mark.asyncio
 async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup):
     p, s, m, llm, handlers = test_setup
     mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
@@ -4632,7 +4784,7 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     reply_target = MagicMock()
     reply_target.message_id = 66814
     reply_target.photo = []
-    reply_target.video = MagicMock(file_id="replied-video-file", duration=5)
+    reply_target.video = MagicMock(file_id="replied-video-file", duration=5, file_size=12_345_678)
     reply_target.video_note = None
     reply_target.voice = None
     reply_target.audio = None
@@ -4675,6 +4827,7 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     assert cached is not None
     assert cached["media_type"] == "video"
     assert cached["media_file_id"] == "replied-video-file"
+    assert cached["media_file_size"] == 12_345_678
     assert handlers._find_media_in_reply_chain(66814) == cached
 
     video_msg = MagicMock()
@@ -4686,7 +4839,7 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     video_msg.photo = []
     video_msg.voice = None
     video_msg.audio = None
-    video_msg.video = MagicMock(file_id="incoming-video-file", duration=4)
+    video_msg.video = MagicMock(file_id="incoming-video-file", duration=4, file_size=25_000_000)
     video_msg.video_note = None
     video_msg.document = None
     video_msg.sticker = None
@@ -4707,7 +4860,7 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     voice_msg.text = None
     voice_msg.caption = "@pletykas_bot use this voice"
     voice_msg.photo = []
-    voice_msg.voice = MagicMock(file_id="incoming-voice-file", duration=3)
+    voice_msg.voice = MagicMock(file_id="incoming-voice-file", duration=3, file_size=512_345)
     voice_msg.audio = None
     voice_msg.video = None
     voice_msg.video_note = None
@@ -4732,10 +4885,12 @@ async def test_on_message_caches_replied_to_video_and_ingests_av_file_ids(test_s
     video_entry = next(item for item in history if item.get("id") == 66820)
     assert video_entry["media_type"] == "video"
     assert video_entry["media_file_id"] == "incoming-video-file"
+    assert video_entry["media_file_size"] == 25_000_000
     assert video_entry["text"] == "[Video 4s] @pletykas_bot make this anime"
     voice_entry = next(item for item in history if item.get("id") == 66821)
     assert voice_entry["media_type"] == "audio"
     assert voice_entry["media_file_id"] == "incoming-voice-file"
+    assert voice_entry["media_file_size"] == 512_345
     assert voice_entry["text"] == "[Voice message 3s] @pletykas_bot use this voice"
 
 
