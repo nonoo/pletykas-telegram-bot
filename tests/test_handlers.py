@@ -503,6 +503,166 @@ async def test_bot_mention_or_nickname_ignores_cooldown_and_evaluates_immediatel
         )
     assert len(s.get_chat_history()) == 1
 
+@pytest.mark.asyncio
+async def test_direct_trigger_during_active_evaluation_is_queued(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.username = "pletykas_bot"
+    mock_bot.send_message = AsyncMock(
+        side_effect=[MagicMock(message_id=8001), MagicMock(message_id=8002)]
+    )
+    mock_context = MagicMock(bot=mock_bot)
+
+    first_trigger = {
+        "id": 9101,
+        "from_user_id": 305170404,
+        "from_user_name": "Oshkosh Gosh",
+        "text": "pletykas mondj egy viccet",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    second_trigger = {
+        "id": 9102,
+        "from_user_id": 305170404,
+        "from_user_name": "Oshkosh Gosh",
+        "text": "pletykas meselj valamit",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    s.append_chat_message(first_trigger)
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    calls = []
+
+    async def fake_evaluate(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            first_started.set()
+            await release_first.wait()
+            return ("first reply", None, None, None)
+        return ("second reply", None, None, None)
+
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(side_effect=fake_evaluate)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")):
+        first_task = asyncio.create_task(
+            handlers._execute_evaluation(
+                mock_context, p.group_chat_id, True, first_trigger["id"]
+            )
+        )
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+
+        s.append_chat_message(second_trigger)
+        second_task = asyncio.create_task(
+            handlers._execute_evaluation(
+                mock_context, p.group_chat_id, True, second_trigger["id"]
+            )
+        )
+        await asyncio.sleep(0)
+        assert len(calls) == 1
+
+        release_first.set()
+        await asyncio.gather(first_task, second_task)
+
+    assert len(calls) == 2
+    assert mock_bot.send_message.await_count == 2
+    assert [
+        call.kwargs["reply_to_message_id"]
+        for call in mock_bot.send_message.await_args_list
+    ] == [9101, 9102]
+
+
+@pytest.mark.asyncio
+async def test_passive_evaluation_during_active_evaluation_is_queued_and_coalesced(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.username = "pletykas_bot"
+    sent_messages = []
+    second_sent = asyncio.Event()
+
+    async def fake_send_message(**kwargs):
+        sent_messages.append(kwargs)
+        if len(sent_messages) >= 2:
+            second_sent.set()
+        return MagicMock(message_id=8000 + len(sent_messages))
+
+    mock_bot.send_message = AsyncMock(side_effect=fake_send_message)
+    mock_context = MagicMock(bot=mock_bot)
+
+    s.append_chat_message({
+        "id": 9201,
+        "from_user_id": 305170404,
+        "from_user_name": "Oshkosh Gosh",
+        "text": "pletykas mondj egy viccet",
+        "media_type": "none",
+        "media_b64": None,
+    })
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    calls = []
+
+    async def fake_evaluate(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            first_started.set()
+            await release_first.wait()
+            return ("first reply", None, None, None)
+        return ("second reply", None, None, None)
+
+    seen_once_calls = []
+    original_once = handlers._execute_evaluation_once
+
+    async def spy_once(**kwargs):
+        seen_once_calls.append((kwargs["is_direct_trigger"], kwargs["trigger_msg_id"]))
+        return await original_once(**kwargs)
+
+    with patch.object(handlers, "_execute_evaluation_once", AsyncMock(side_effect=spy_once)), \
+         patch.object(llm, "evaluate_and_reply", AsyncMock(side_effect=fake_evaluate)), \
+         patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")):
+        first_task = asyncio.create_task(
+            handlers._execute_evaluation(mock_context, p.group_chat_id, True, 9201)
+        )
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+
+        s.append_chat_message({
+            "id": 9202,
+            "from_user_id": 555,
+            "from_user_name": "User",
+            "text": "passive message one",
+            "media_type": "none",
+            "media_b64": None,
+        })
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, False, 9202)
+        assert handlers._pending_passive_triggers[p.group_chat_id] == 9202
+
+        s.append_chat_message({
+            "id": 9203,
+            "from_user_id": 555,
+            "from_user_name": "User",
+            "text": "passive message two",
+            "media_type": "none",
+            "media_b64": None,
+        })
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, False, 9203)
+        assert handlers._pending_passive_triggers[p.group_chat_id] == 9203
+        assert len(seen_once_calls) == 1
+
+        release_first.set()
+        await asyncio.wait_for(second_sent.wait(), timeout=1)
+        await asyncio.gather(first_task)
+
+    assert seen_once_calls == [(True, 9201), (False, 9203)]
+    assert len(calls) == 2
+    assert len(sent_messages) == 2
+    assert sent_messages[0]["reply_to_message_id"] == 9201
+    assert sent_messages[1]["reply_to_message_id"] is None
+
+
 def test_debounce_job_logging_suppressed():
     from main import APSchedulerJobDurationFilter, DebounceJobFilter, HTTPRequestLogFilter
 

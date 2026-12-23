@@ -448,6 +448,9 @@ class BotHandlers:
         self.llm = llm
         self._debounce_jobs: Dict[int, Any] = {}
         self._active_evaluations: set[int] = set()
+        self._evaluation_locks: Dict[int, asyncio.Lock] = {}
+        self._pending_passive_triggers: Dict[int, int] = {}
+        self._passive_drain_scheduled: set[int] = set()
         # Message ID (str) → base64 photo of the message a user replied to, oldest evicted first.
         self._reply_photo_cache: Dict[str, str] = {}
         # Message ID (str) → metadata for a replied-to video/audio message outside history.
@@ -2465,20 +2468,118 @@ class BotHandlers:
         is_direct_trigger: bool,
         trigger_msg_id: int,
     ) -> None:
-        """Performs LLM conversation evaluation and dispatches replies, reactions, or images."""
+        """Serializes evaluations per chat, queueing direct triggers and coalescing passive ones."""
+        if not is_direct_trigger:
+            # Check sleep schedule for passive conversation entry
+            if self.state.is_sleeping():
+                logger.debug("Bot is sleeping; skipping autonomous conversation entry")
+                return
+            if chat_id in self._active_evaluations:
+                self._pending_passive_triggers[chat_id] = trigger_msg_id
+                logger.debug(
+                    "Evaluation already in progress for chat %d; queued passive trigger %s",
+                    chat_id,
+                    trigger_msg_id,
+                )
+                return
+            if chat_id in self._pending_passive_triggers:
+                self._pending_passive_triggers[chat_id] = trigger_msg_id
+                logger.debug(
+                    "Passive evaluation already queued for chat %d; coalesced trigger %s",
+                    chat_id,
+                    trigger_msg_id,
+                )
+                self._schedule_pending_passive_drain(context, chat_id)
+                return
+
+        lock = self._evaluation_locks.setdefault(chat_id, asyncio.Lock())
         if chat_id in self._active_evaluations:
-            logger.debug("Evaluation already in progress for chat %d, skipping duplicate", chat_id)
-            return
-
-        # Check sleep schedule for passive conversation entry
-        if not is_direct_trigger and self.state.is_sleeping():
-            logger.debug("Bot is sleeping; skipping autonomous conversation entry")
-            return
-
+            logger.debug(
+                "Evaluation already in progress for chat %d; queueing direct trigger %s",
+                chat_id,
+                trigger_msg_id,
+            )
+        await lock.acquire()
         self._active_evaluations.add(chat_id)
-        bot_username = context.bot.username or ""
-
         try:
+            await self._execute_evaluation_once(
+                context=context,
+                chat_id=chat_id,
+                is_direct_trigger=is_direct_trigger,
+                trigger_msg_id=trigger_msg_id,
+            )
+        finally:
+            self._active_evaluations.discard(chat_id)
+            lock.release()
+            self._schedule_pending_passive_drain(context, chat_id)
+
+    def _schedule_pending_passive_drain(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+    ) -> None:
+        """Starts at most one background drain task for coalesced passive evaluations."""
+        if chat_id not in self._pending_passive_triggers:
+            return
+        if chat_id in self._passive_drain_scheduled:
+            return
+        self._passive_drain_scheduled.add(chat_id)
+        asyncio.create_task(self._drain_pending_passive(context, chat_id))
+
+    async def _drain_pending_passive(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+    ) -> None:
+        """Runs the latest queued passive evaluation after active work finishes."""
+        try:
+            lock = self._evaluation_locks.setdefault(chat_id, asyncio.Lock())
+            while chat_id in self._pending_passive_triggers:
+                if self.state.is_sleeping():
+                    self._pending_passive_triggers.pop(chat_id, None)
+                    logger.debug(
+                        "Bot is sleeping; discarding queued passive evaluation for chat %d",
+                        chat_id,
+                    )
+                    return
+                await lock.acquire()
+                try:
+                    trigger_id = self._pending_passive_triggers.pop(chat_id, None)
+                    if trigger_id is None:
+                        return
+                    if self.state.is_sleeping():
+                        logger.debug(
+                            "Bot is sleeping; discarding queued passive evaluation for chat %d",
+                            chat_id,
+                        )
+                        return
+                    self._active_evaluations.add(chat_id)
+                    try:
+                        await self._execute_evaluation_once(
+                            context=context,
+                            chat_id=chat_id,
+                            is_direct_trigger=False,
+                            trigger_msg_id=trigger_id,
+                        )
+                    finally:
+                        self._active_evaluations.discard(chat_id)
+                finally:
+                    lock.release()
+        finally:
+            self._passive_drain_scheduled.discard(chat_id)
+            if chat_id in self._pending_passive_triggers and not self.state.is_sleeping():
+                self._schedule_pending_passive_drain(context, chat_id)
+
+    async def _execute_evaluation_once(
+        self,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int,
+        is_direct_trigger: bool,
+        trigger_msg_id: int,
+    ) -> None:
+        """Runs one serialized LLM evaluation and dispatches replies, reactions, or media."""
+        try:
+            bot_username = context.bot.username or ""
             transcript = self._format_transcript(self.state.get_chat_history())
             memory_ctx = self.memory.format_for_context()
             sys_prompt = self.state.get_effective_system_prompt()
@@ -3097,7 +3198,6 @@ class BotHandlers:
                 except Exception:
                     pass
         finally:
-            self._active_evaluations.discard(chat_id)
             self.state.debug_log.cap()
 
     # --- Incoming Message Handlers ---
