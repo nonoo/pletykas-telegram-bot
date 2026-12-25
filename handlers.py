@@ -174,6 +174,39 @@ MEDIA_BYTES_CACHE_SIZE = 8
 TELEGRAM_DOWNLOAD_LIMIT_BYTES = int(FileSizeLimit.FILESIZE_DOWNLOAD)
 _HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 _WHITESPACE_PATTERN = re.compile(r"\s+")
+# Telegram sends non-native media (notably .webm video) as document files; classify them as AV.
+_VIDEO_DOCUMENT_EXTENSIONS = frozenset({
+    ".webm", ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".mpeg", ".mpg", ".wmv", ".flv", ".3gp", ".ogv",
+})
+_AUDIO_DOCUMENT_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".flac", ".aac", ".wma", ".amr", ".aiff", ".aif",
+})
+
+
+def _document_display_name(document: Any, fallback: str) -> str:
+    file_name = getattr(document, "file_name", None)
+    if isinstance(file_name, str) and file_name.strip():
+        return file_name.strip()
+    return fallback
+
+
+def _classify_media_document(document: Any) -> Optional[str]:
+    """Returns 'video' or 'audio' for media documents (including .webm), else None."""
+    if document is None:
+        return None
+    mime = getattr(document, "mime_type", None)
+    mime_type = mime.strip().lower() if isinstance(mime, str) else ""
+    if mime_type.startswith("video/"):
+        return "video"
+    if mime_type.startswith("audio/"):
+        return "audio"
+    file_name = getattr(document, "file_name", None)
+    extension = os.path.splitext(file_name.strip().lower())[1] if isinstance(file_name, str) else ""
+    if extension in _VIDEO_DOCUMENT_EXTENSIONS:
+        return "video"
+    if extension in _AUDIO_DOCUMENT_EXTENSIONS:
+        return "audio"
+    return None
 
 
 def normalize_message_text(text: str) -> str:
@@ -1402,7 +1435,13 @@ class BotHandlers:
             return "[Video]"
         if getattr(reply, "voice", None):
             return "[Voice message]"
-        if getattr(reply, "document", None):
+        document = getattr(reply, "document", None)
+        if document:
+            document_kind = _classify_media_document(document)
+            if document_kind == "video":
+                return f"[Video: {_document_display_name(document, 'video')}]"
+            if document_kind == "audio":
+                return f"[Audio: {_document_display_name(document, 'audio')}]"
             return "[Document]"
         if getattr(reply, "sticker", None):
             return "[Sticker]"
@@ -1824,6 +1863,23 @@ class BotHandlers:
                             getattr(audio, "file_size", None)
                         ),
                         "text": f"[Audio: {fname}]",
+                    }
+        if entry is None:
+            document = getattr(reply, "document", None)
+            document_kind = _classify_media_document(document)
+            if document_kind is not None:
+                file_id = getattr(document, "file_id", None)
+                if isinstance(file_id, str) and file_id:
+                    fname = _document_display_name(document, document_kind)
+                    label_prefix = "Video" if document_kind == "video" else "Audio"
+                    entry = {
+                        "id": key,
+                        "media_type": document_kind,
+                        "media_file_id": file_id,
+                        "media_file_size": self._coerce_media_file_size(
+                            getattr(document, "file_size", None)
+                        ),
+                        "text": f"[{label_prefix}: {fname}]",
                     }
         if entry is None:
             return
@@ -3426,9 +3482,22 @@ class BotHandlers:
                 getattr(message.video_note, "file_size", None)
             )
         elif message.document:
-            fname = message.document.file_name or "document"
-            user_text = f"[Document: {fname}] {message.caption or ''}".strip()
-            media_type = "placeholder"
+            document = message.document
+            fname = _document_display_name(document, "document")
+            document_kind = _classify_media_document(document)
+            if document_kind is not None:
+                label_prefix = "Video" if document_kind == "video" else "Audio"
+                user_text = f"[{label_prefix}: {fname}] {message.caption or ''}".strip()
+                media_type = document_kind
+                document_file_id = getattr(document, "file_id", None)
+                if isinstance(document_file_id, str) and document_file_id:
+                    media_file_id = document_file_id
+                media_file_size = self._coerce_media_file_size(
+                    getattr(document, "file_size", None)
+                )
+            else:
+                user_text = f"[Document: {fname}] {message.caption or ''}".strip()
+                media_type = "placeholder"
         elif message.sticker:
             emoji = message.sticker.emoji or ""
             user_text = f"[Sticker {emoji}]".strip()
