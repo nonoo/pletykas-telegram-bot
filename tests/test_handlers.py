@@ -5059,6 +5059,69 @@ async def test_video_edit_resolves_webm_document_by_message_id(test_setup):
 
 
 @pytest.mark.asyncio
+async def test_video_plain_followup_reply_tokens_fall_back_to_latest_history_media(test_setup):
+    """Plain follow-up after media must still resolve if the model drifts to Source/Reference: reply."""
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
+    mock_bot.send_chat_action = AsyncMock()
+    sent_video = MagicMock(message_id=7055)
+    sent_video.video = MagicMock(file_id="followup-edited-result")
+    mock_bot.send_video = AsyncMock(return_value=sent_video)
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=7999))
+    mock_bot.get_file = AsyncMock(return_value=_mock_download_file(b"webm-source-bytes"))
+    mock_context = MagicMock(bot=mock_bot)
+    photo_bytes = _tiny_png("blue")
+
+    s.append_chat_message(_photo_history_entry(69732, "blue", "[Photo: four men]"))
+    s.append_chat_message({
+        "id": 69733,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "[Video: Bottle_Dance.webm]",
+        "media_type": "video",
+        "media_b64": None,
+        "media_file_id": "webm-document-file",
+        "media_file_size": 4_100_000,
+    })
+    trigger_entry = {
+        "id": 69734,
+        "from_user_id": 133687316,
+        "from_user_name": "Norbert",
+        "text": "pletyi szerkeszd at az elobbi videomat",
+        "media_type": "none",
+        "media_b64": None,
+    }
+    s.append_chat_message(trigger_entry)
+    video_spec = {
+        "type": "video",
+        "prompt": "Replace every actor in @Video1 with the four men from @Image1",
+        "caption": "Kész a csere!",
+        "status": "Átnyomom a srácokat...",
+        "source": "reply",
+        "mode": "modify",
+        "duration": 6,
+        "duration_explicit": True,
+        "ratio": "16:9",
+        "reference_images": ["69732"],
+        "reference_videos": ["reply"],
+        "reference_audios": [],
+    }
+
+    with patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-video")) as mock_gen:
+        result = await handlers._dispatch_video_action(
+            mock_context, p.group_chat_id, True, 69734, trigger_entry, None, video_spec, None
+        )
+
+    assert result is None
+    mock_bot.get_file.assert_awaited_once_with("webm-document-file")
+    gen_kwargs = mock_gen.call_args.kwargs
+    assert gen_kwargs["mode"] == "modify"
+    assert gen_kwargs["reference_images"] == [photo_bytes]
+    assert gen_kwargs["reference_videos"] == [b"webm-source-bytes"]
+    mock_bot.send_video.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_on_message_caches_replied_webm_document_and_resolves_source_reply(test_setup):
     p, s, m, llm, handlers = test_setup
     s.set_spontaneous_settings(enabled=False)

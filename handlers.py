@@ -1963,6 +1963,18 @@ class BotHandlers:
                 return item
         return self._cached_media_entry(target, kind)
 
+    def _find_latest_media_in_history(self, kind: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Returns the newest chat-history entry with usable media of the given kind."""
+        for item in reversed(self.state.get_chat_history()):
+            entry_kind = self._entry_media_kind(item)
+            if (
+                entry_kind
+                and (kind is None or entry_kind == kind)
+                and self._entry_has_media(item, entry_kind)
+            ):
+                return item
+        return None
+
     def _find_media_in_reply_chain(
         self, message_id: Any, kind: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
@@ -2081,16 +2093,17 @@ class BotHandlers:
         lower = key.lower()
         if lower == "reply":
             if trigger_entry:
-                if (
-                    self._entry_media_kind(trigger_entry) == kind
-                    and self._entry_has_media(trigger_entry, kind)
-                ):
+                trigger_kind = self._entry_media_kind(trigger_entry)
+                if trigger_kind == kind and self._entry_has_media(trigger_entry, kind):
                     return trigger_entry
                 target_id = trigger_entry.get("reply_to_msg_id")
                 if target_id:
                     found = self._find_media_in_reply_chain(target_id, kind)
                     if found:
                         return found
+                elif trigger_kind is None:
+                    # Model drift: plain follow-up says 'reply' instead of the media message ID.
+                    return self._find_latest_media_in_history(kind)
             return None
         if key.isdigit():
             return self._find_media_by_id(key, kind)
@@ -2178,10 +2191,11 @@ class BotHandlers:
                         trigger_kind = self._entry_media_kind(trigger_entry)
                         if trigger_kind and self._entry_has_media(trigger_entry, trigger_kind):
                             source_entry = trigger_entry
-                    if source_entry is None and trigger_entry:
-                        target_id = trigger_entry.get("reply_to_msg_id")
-                        if target_id:
+                        elif trigger_entry.get("reply_to_msg_id"):
+                            target_id = trigger_entry.get("reply_to_msg_id")
                             source_entry = self._find_media_in_reply_chain(target_id)
+                        elif trigger_kind is None:
+                            source_entry = self._find_latest_media_in_history("video")
                 elif source.isdigit():
                     source_entry = self._find_media_by_id(source)
                 if source_entry is not None:
