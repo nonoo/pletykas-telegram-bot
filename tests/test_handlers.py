@@ -806,7 +806,9 @@ async def test_evaluation_fallback_sent_after_second_timeout(test_setup):
     # Retried once, still timed out: exactly one message, the error fallback, replying to the trigger
     assert mock_eval.await_count == 2
     assert mock_bot.send_message.await_count == 1
-    assert "tangled up" in mock_bot.send_message.call_args.kwargs["text"]
+    fallback_text = mock_bot.send_message.call_args.kwargs["text"]
+    assert "tangled up" in fallback_text
+    assert "Error: TimeoutError" in fallback_text
     assert mock_bot.send_message.call_args.kwargs["reply_to_message_id"] == 1234
 
 
@@ -827,7 +829,8 @@ async def test_evaluation_no_retry_on_non_timeout_error(test_setup):
     # Only timeouts are retried; a provider 5xx goes straight to the fallback
     assert mock_eval.await_count == 1
     assert mock_bot.send_message.await_count == 1
-    assert "tangled up" in mock_bot.send_message.call_args.kwargs["text"]
+    fallback_text = mock_bot.send_message.call_args.kwargs["text"]
+    assert "Error: OpenAI compatible API error 500: upstream boom" in fallback_text
 
 
 @pytest.mark.asyncio
