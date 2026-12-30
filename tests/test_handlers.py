@@ -4029,7 +4029,6 @@ async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
     }
     with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
          patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
-         patch("llm.probe_video_duration", AsyncMock(return_value=9)), \
          patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen:
         await handlers._execute_evaluation(
             mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8002
@@ -4046,7 +4045,7 @@ async def test_video_edit_reply_to_stored_video_resolves_source(test_setup):
 
 
 @pytest.mark.asyncio
-async def test_video_edit_uses_reference_video_duration_when_omitted(test_setup):
+async def test_video_edit_uses_default_duration_when_omitted(test_setup):
     p, s, m, llm, handlers = test_setup
     mock_bot = MagicMock(id=9999, first_name="Pletykas", username="pletykas_bot")
     mock_bot.send_chat_action = AsyncMock()
@@ -4090,15 +4089,13 @@ async def test_video_edit_uses_reference_video_duration_when_omitted(test_setup)
 
     with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, video_spec, None))), \
          patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
-         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
          patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen:
         await handlers._execute_evaluation(
             mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=8202
         )
 
-    mock_probe_d.assert_awaited_once_with(b"source-video-bytes")
     gen_kwargs = mock_gen.call_args.kwargs
-    assert gen_kwargs["duration"] == 9
+    assert gen_kwargs["duration"] == 11
     assert gen_kwargs["mode"] == "modify"
     assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]
     mock_bot.send_video.assert_awaited_once()
@@ -4296,7 +4293,6 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
     }
     with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=(None, None, image_spec, None))), \
          patch.object(handlers, "_recall_deep_memory", AsyncMock(return_value="")), \
-         patch("llm.probe_video_duration", AsyncMock(return_value=7)), \
          patch.object(llm, "generate_video", AsyncMock(return_value=b"edited-bytes")) as mock_gen, \
          patch.object(llm, "generate_image", AsyncMock()) as mock_image_gen:
         await handlers._execute_evaluation(
@@ -4307,7 +4303,7 @@ async def test_image_action_targeting_video_is_rerouted_to_video_edit(test_setup
     mock_gen.assert_awaited_once()
     gen_kwargs = mock_gen.call_args.kwargs
     assert gen_kwargs["mode"] == "modify"
-    assert gen_kwargs["duration"] == 7
+    assert gen_kwargs["duration"] == 11
     assert gen_kwargs["ratio"] == "1:1"
     assert gen_kwargs["prompt"] == "Edit @Video1 so the computer keeps its shape"
     assert gen_kwargs["reference_videos"] == [b"source-video-bytes"]

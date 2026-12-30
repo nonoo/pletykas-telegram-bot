@@ -15,7 +15,6 @@ from llm import (
     infer_video_ratio_from_text,
     normalize_video_for_meta_with_audio_info,
     probe_video_aspect_ratio,
-    probe_video_duration,
     sanitize_reply_text,
     select_video_aspect_ratio,
 )
@@ -1866,20 +1865,6 @@ async def test_probe_video_aspect_ratio_uses_display_rotation():
         assert await probe_video_aspect_ratio(b"rotated-video") == "3:4"
 
 
-@pytest.mark.asyncio
-async def test_probe_video_duration_rounds_and_clamps():
-    with patch("llm.shutil.which", return_value="/usr/bin/ffprobe"), \
-         patch(
-             "llm._probe_media_duration",
-             AsyncMock(side_effect=[6.315, 2.2, 42.6, 3.49, None]),
-         ):
-        assert await probe_video_duration(b"video") == 6
-        assert await probe_video_duration(b"video") == 4
-        assert await probe_video_duration(b"video") == 30
-        assert await probe_video_duration(b"video") == 4
-        assert await probe_video_duration(b"video") is None
-
-
 def test_video_prompt_maps_orientation_and_uses_configured_defaults():
     p = Params()
     s = StateManager("test.json")
@@ -2194,10 +2179,12 @@ async def test_generate_video_uses_stored_default_settings():
 
 
 @pytest.mark.asyncio
-async def test_generate_video_uses_reference_video_duration_when_omitted():
+async def test_generate_video_uses_default_duration_with_reference_video_when_omitted():
     p = Params()
     p.model_api_key = "or-key"
-    client = LLMClient(p, StateManager("test.json"))
+    s = StateManager("test.json")
+    s.set_video_duration(8)
+    client = LLMClient(p, s)
 
     polling_url = "https://openrouter.ai/api/v1/videos/job-ref-duration"
     content_url = "https://openrouter.ai/api/v1/videos/job-ref-duration/content?index=0"
@@ -2217,7 +2204,6 @@ async def test_generate_video_uses_reference_video_duration_when_omitted():
 
     with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
          patch("llm.asyncio.sleep", AsyncMock()), \
-         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
          patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="4:3")), \
          patch(
              "llm.normalize_video_for_meta_with_audio_info",
@@ -2230,9 +2216,8 @@ async def test_generate_video_uses_reference_video_duration_when_omitted():
         )
 
     assert result == b"mp4-ref"
-    mock_probe_d.assert_awaited_once_with(b"raw-video")
     payload = session.post.call_args.kwargs["json"]
-    assert payload["duration"] == 9
+    assert payload["duration"] == 8
     assert payload["task"] == "edit"
 
 
@@ -2257,7 +2242,6 @@ async def test_generate_video_overrides_and_reference_media():
     image_bytes = _tiny_png("red")
     with patch.object(client, "_get_session", AsyncMock(return_value=session)), \
          patch("llm.asyncio.sleep", AsyncMock()), \
-         patch("llm.probe_video_duration", AsyncMock(return_value=9)) as mock_probe_d, \
          patch("llm.probe_video_aspect_ratio", AsyncMock(return_value="4:3")) as mock_probe_v, \
          patch("llm.normalize_video_for_meta_with_audio_info", AsyncMock(return_value=(b"norm-video", True))) as mock_norm_v, \
          patch("llm.normalize_audio_for_meta", AsyncMock(return_value=b"norm-audio")) as mock_norm_a:
@@ -2273,7 +2257,6 @@ async def test_generate_video_overrides_and_reference_media():
         )
 
     assert result == b"edited-mp4"
-    mock_probe_d.assert_not_awaited()
     mock_probe_v.assert_awaited_once_with(b"raw-video")
     mock_norm_v.assert_awaited_once_with(b"raw-video", "4:3")
     mock_norm_a.assert_awaited_once_with(b"raw-audio")
