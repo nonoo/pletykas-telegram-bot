@@ -31,6 +31,8 @@ from params import (
 )
 from state import StateManager
 from webtools import (
+    WEB_FETCH_MAX_BYTES,
+    WEB_FETCH_MAX_CHARS,
     WEB_MAX_FETCHES_PER_TURN,
     WEB_MAX_SEARCHES_PER_TURN,
     fetch_url,
@@ -1421,14 +1423,22 @@ class LLMClient:
         """Public helper to extract <FORGET>...</FORGET> block and strip it from text."""
         return extract_forget(text)
 
-    def _extract_web_tools(self, text: str) -> Tuple[str, List[str], List[str]]:
-        """Extracts <WEB_SEARCH:query> / <FETCH_URL:url> tags and strips them from text."""
+    def _extract_web_tools(
+        self, text: str
+    ) -> Tuple[str, List[str], List[Tuple[str, bool]]]:
+        """Extracts <WEB_SEARCH:query> / <FETCH_URL:url [full]> tags and strips them from text."""
         if not text:
             return text, [], []
         queries = [q.strip() for q in re.findall(r"<WEB_SEARCH:\s*([^>]+)>", text, re.IGNORECASE)]
-        urls = [u.strip() for u in re.findall(r"<FETCH_URL:\s*([^>\s]+)>", text, re.IGNORECASE)]
+        urls: List[Tuple[str, bool]] = []
+        for raw in re.findall(r"<FETCH_URL:\s*([^>]+)>", text, re.IGNORECASE):
+            parts = raw.strip().split()
+            if not parts:
+                continue
+            full = any(part.lower() == "full" for part in parts[1:])
+            urls.append((parts[0], full))
         cleaned = _WEB_TOOL_TAG_RE.sub("", text)
-        return cleaned.strip(), [q for q in queries if q], [u for u in urls if u]
+        return cleaned.strip(), [q for q in queries if q], urls
 
     def _extract_image_requests(self, text: str) -> Tuple[str, List[str]]:
         """Extracts <FETCH_IMAGE:id[,id...]> tags and strips them from text."""
@@ -1523,7 +1533,9 @@ class LLMClient:
         )
         return "\n\n".join(sections)
 
-    async def _run_web_tools(self, queries: List[str], urls: List[str]) -> str:
+    async def _run_web_tools(
+        self, queries: List[str], urls: List[Tuple[str, bool]]
+    ) -> str:
         """Executes web searches and page fetches, returning a formatted results block."""
         session = await self._get_session()
         sections: List[str] = []
@@ -1538,8 +1550,13 @@ class LLMClient:
                 lines.append(f"   {item.get('url', '')}")
                 lines.append(f"   {item.get('snippet', '')}")
             sections.append("\n".join(lines))
-        for url in urls[:WEB_MAX_FETCHES_PER_TURN]:
-            content = await fetch_url(session, url)
+        for item in urls[:WEB_MAX_FETCHES_PER_TURN]:
+            url, full = item
+            content = (
+                await fetch_url(session, url, max_chars=None)
+                if full
+                else await fetch_url(session, url)
+            )
             sections.append(f"Content of {url}:\n{content}" if content else f"Could not fetch {url}.")
         block = "\n\n".join(sections)
         self._log_debug_payload("WEB TOOL RESULTS", block)
@@ -1709,10 +1726,11 @@ Options:
 You may include both your in-character text message and the <POLL> block in the same response.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Question:' and 'Options:' and tag names '<POLL>' and '</POLL>' verbatim. NEVER translate these keywords into Hungarian or any other language (e.g. NEVER write 'Kérdés:' or 'Opciók:'), even though the question text and options themselves are in the chat language."""
 
-        tools_section = """[Web Search & Page Fetch Tools]
+        tools_section = f"""[Web Search & Page Fetch Tools]
 When you need current or external information (weather, news, sports, facts beyond your knowledge), use these tools instead of guessing:
-- To search the web: output `<WEB_SEARCH:your search query>` (e.g. `<WEB_SEARCH:weather Budapest today>`). You may output up to 3 search tags per turn.
-- To read a page: output `<FETCH_URL:https://example.com/page>` to fetch a website's readable text content (e.g. a weather page or article found via search). You may output up to 2 fetch tags per turn.
+- To search the web: output `<WEB_SEARCH:your search query>` (e.g. `<WEB_SEARCH:weather Budapest today>`). You may output up to {WEB_MAX_SEARCHES_PER_TURN} search tags per turn.
+- To read a page: output `<FETCH_URL:https://example.com/page>` to fetch a website's readable text content (e.g. a weather page or article found via search). Fetched text is capped at {WEB_FETCH_MAX_CHARS} characters and pages are downloaded up to {WEB_FETCH_MAX_BYTES} bytes ({WEB_FETCH_MAX_BYTES // 1024} KiB); when either limit truncates the content, the result ends with a `[Truncated: ...]` marker. You may output up to {WEB_MAX_FETCHES_PER_TURN} fetch tags per turn.
+- To read the full extracted text without the {WEB_FETCH_MAX_CHARS}-character cap: output `<FETCH_URL:https://example.com/page full>` (put `full` after the URL). The {WEB_FETCH_MAX_BYTES}-byte download cap still applies; if it cuts the page, the result includes a truncation marker saying the rest was not downloaded.
 Rules: output tool tags WITHOUT any other text in that turn; the tool results will be fed back to you and you then write your normal in-character reply incorporating them. If results are missing or useless, say so in character instead of inventing facts.
 CRITICAL PROTOCOL RULE: You MUST always keep the exact tag names '<WEB_SEARCH:...>' and '<FETCH_URL:...>' verbatim. NEVER translate them."""
 

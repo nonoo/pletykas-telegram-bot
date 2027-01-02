@@ -410,6 +410,8 @@ def test_sanitize_reply_text_strips_leftover_protocol_markup():
     assert sanitize_reply_text("<NO_REPLY>\nSzia, mi van?") == "Szia, mi van?"
     assert sanitize_reply_text("<REACTION:🔥>\nSzia!") == "Szia!"
     assert sanitize_reply_text("<WEB_SEARCH:weather budapest>") == ""
+    assert sanitize_reply_text("<FETCH_URL:https://example.com/page full>") == ""
+    assert sanitize_reply_text("Szia! <FETCH_URL:https://example.com/page full>") == "Szia!"
     assert sanitize_reply_text("<FETCH_IMAGE:68839>") == ""
     assert sanitize_reply_text("Szia! <FETCH_IMAGE:68839, 68823>") == "Szia!"
     assert sanitize_reply_text("<GENERATE_IMAGE>\nPrompt: x\nCaption: y\n</GENERATE_IMAGE>") == ""
@@ -688,12 +690,19 @@ def test_extract_web_tools():
     )
     assert cleaned == "Nézzük meg!"
     assert queries == ["weather Budapest today"]
-    assert urls == ["https://example.com/page"]
+    assert urls == [("https://example.com/page", False)]
 
-    cleaned2, queries2, urls2 = client._extract_web_tools("<WEB_SEARCH:   > <WEB_SEARCH:a> <WEB_SEARCH:b>")
+    cleaned2, queries2, urls2 = client._extract_web_tools(
+        "<WEB_SEARCH:   > <WEB_SEARCH:a> <WEB_SEARCH:b> "
+        "<FETCH_URL:https://example.com/full full> "
+        "<FETCH_URL:https://example.com/other FULL>"
+    )
     assert cleaned2 == ""
     assert queries2 == ["a", "b"]
-    assert urls2 == []
+    assert urls2 == [
+        ("https://example.com/full", True),
+        ("https://example.com/other", True),
+    ]
 
     assert client._extract_web_tools("plain reply") == ("plain reply", [], [])
     assert client._extract_web_tools("") == ("", [], [])
@@ -717,6 +726,46 @@ def test_extract_image_requests():
     assert ids2 == ["1", "2", "3"]  # capped per turn, invalid tokens ignored
 
     assert client._extract_image_requests("plain reply") == ("plain reply", [])
+
+
+@pytest.mark.asyncio
+async def test_run_web_tools_requests_full_text_when_flagged():
+    p = Params()
+    client = LLMClient(p, StateManager("test.json"))
+    calls = []
+
+    async def fake_fetch(session, url, max_chars=8000):
+        calls.append((url, max_chars))
+        return "page text"
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=object())), \
+         patch("llm.fetch_url", side_effect=fake_fetch):
+        block = await client._run_web_tools(
+            [],
+            [
+                ("https://example.com/capped", False),
+                ("https://example.com/full", True),
+            ],
+        )
+
+    assert calls == [
+        ("https://example.com/capped", 8000),
+        ("https://example.com/full", None),
+    ]
+    assert "Content of https://example.com/full:\npage text" in block
+
+
+def test_web_tools_prompt_documents_limits_and_full_flag():
+    p = Params()
+    client = LLMClient(p, StateManager("test.json"))
+    static = client._build_static_instructions()
+
+    assert "Fetched text is capped at 8000 characters" in static
+    assert "262144 bytes (256 KiB)" in static
+    assert "up to 3 search tags per turn" in static
+    assert "up to 2 fetch tags per turn" in static
+    assert "<FETCH_URL:https://example.com/page full>" in static
+    assert "[Truncated: ...]" in static
 
 
 @pytest.mark.asyncio
@@ -798,7 +847,7 @@ async def test_evaluate_and_reply_strips_tool_tags_from_followup():
         return "Itt a tartalom! <WEB_SEARCH:more> <FETCH_URL:https://example.com/other>", 20, 10
 
     with patch.object(client, "_call_openai_compatible", AsyncMock(side_effect=mock_call_openai)), \
-         patch.object(client, "_run_web_tools", AsyncMock(return_value="Content of https://example.com/page:\nHello")):
+         patch.object(client, "_run_web_tools", AsyncMock(return_value="Content of https://example.com/page:\nHello")) as mock_tools:
         text, _, _, _ = await client.evaluate_and_reply(
             system_prompt="sys",
             memory_context="mem",
@@ -808,6 +857,7 @@ async def test_evaluate_and_reply_strips_tool_tags_from_followup():
         )
 
     # Exactly one tool round: the follow-up's own tool tags are stripped, never executed
+    mock_tools.assert_awaited_once_with([], [("https://example.com/page", False)])
     assert len(prompts) == 2
     assert text == "Itt a tartalom!"
 

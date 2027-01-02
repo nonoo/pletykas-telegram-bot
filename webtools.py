@@ -1,7 +1,7 @@
 """Provider-independent web tools: DuckDuckGo HTML search and page text extraction.
 
 Pure parsing helpers plus thin aiohttp wrappers used by LLMClient to execute
-<WEB_SEARCH:query> / <FETCH_URL:url> protocol tags. All network functions
+<WEB_SEARCH:query> / <FETCH_URL:url [full]> protocol tags. All network functions
 degrade to empty results on any failure (never raise), mirroring the
 LLMClient.embed_texts philosophy.
 """
@@ -10,7 +10,7 @@ import logging
 import re
 import urllib.parse
 from html import unescape
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import aiohttp
 
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 WEB_SEARCH_URL = "https://html.duckduckgo.com/html/"
 WEB_TIMEOUT_SEC = 10
 WEB_SEARCH_RESULTS = 5
-WEB_FETCH_MAX_CHARS = 4000
+WEB_FETCH_MAX_CHARS = 8000
 WEB_FETCH_MAX_BYTES = 262144  # download cap before text extraction
 WEB_MAX_SEARCHES_PER_TURN = 3
 WEB_MAX_FETCHES_PER_TURN = 2
@@ -73,8 +73,8 @@ def parse_ddg_results(html: str, max_results: int = WEB_SEARCH_RESULTS) -> List[
         return []
 
 
-def html_to_text(html: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
-    """Extracts readable text from raw HTML. Never raises."""
+def html_to_text(html: str, max_chars: Optional[int] = WEB_FETCH_MAX_CHARS) -> str:
+    """Extracts readable text from raw HTML. Never raises; max_chars=None disables truncation."""
     if not html:
         return ""
     try:
@@ -82,7 +82,7 @@ def html_to_text(html: str, max_chars: int = WEB_FETCH_MAX_CHARS) -> str:
         text = _STYLE_RE.sub(" ", text)
         text = _TAG_RE.sub(" ", text)
         text = _WHITESPACE_RE.sub(" ", unescape(text)).strip()
-        return text[:max_chars]
+        return text if max_chars is None else text[:max_chars]
     except Exception as e:
         logger.warning("Failed to convert HTML to text: %s", e)
         return ""
@@ -115,9 +115,13 @@ async def web_search(
 async def fetch_url(
     session: aiohttp.ClientSession,
     url: str,
-    max_chars: int = WEB_FETCH_MAX_CHARS,
+    max_chars: Optional[int] = WEB_FETCH_MAX_CHARS,
 ) -> str:
-    """Fetches an http(s) page and returns its readable text. Returns "" on any failure (never raises)."""
+    """Fetches an http(s) page and returns its readable text. Returns "" on any failure (never raises).
+
+    Truncated results end with an explicit marker. max_chars=None returns the full extracted text
+    still within the raw byte download cap.
+    """
     if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
         logger.warning("Refusing to fetch non-HTTP URL: %r", url)
         return ""
@@ -132,17 +136,38 @@ async def fetch_url(
                 logger.warning("Fetch of %r returned non-text content type %r", url, content_type)
                 return ""
             charset = resp.charset or "utf-8"
-            # StreamReader.read(n) may return short reads, so accumulate until the cap or EOF.
+            # StreamReader.read(n) may return short reads, so accumulate until cap+1 bytes or EOF.
+            # Reading one byte past the cap lets us detect truncation even when the body is exact.
             chunks: List[bytes] = []
             total = 0
-            while total < WEB_FETCH_MAX_BYTES:
-                chunk = await resp.content.read(WEB_FETCH_MAX_BYTES - total)
+            while total <= WEB_FETCH_MAX_BYTES:
+                chunk = await resp.content.read(WEB_FETCH_MAX_BYTES - total + 1)
                 if not chunk:
                     break
                 chunks.append(chunk)
                 total += len(chunk)
             raw = b"".join(chunks)
+            byte_truncated = len(raw) > WEB_FETCH_MAX_BYTES
+            if byte_truncated:
+                raw = raw[:WEB_FETCH_MAX_BYTES]
     except Exception as e:
         logger.warning("Failed to fetch %r: %s", url, e)
         return ""
-    return html_to_text(raw.decode(charset, errors="replace"), max_chars)
+    text = html_to_text(raw.decode(charset, errors="replace"), max_chars=None)
+    char_truncated = max_chars is not None and len(text) > max_chars
+    if char_truncated:
+        text = text[:max_chars]
+    notices: List[str] = []
+    if char_truncated:
+        notices.append(
+            f"[Truncated: text capped at {max_chars} characters. Request the full extracted "
+            "text with the 'full' flag, e.g. <FETCH_URL:URL full>.]"
+        )
+    if byte_truncated:
+        notices.append(
+            f"[Truncated: response exceeded the {WEB_FETCH_MAX_BYTES}-byte download limit; "
+            "remaining content was not downloaded.]"
+        )
+    if notices:
+        text = text + ("\n\n" if text else "") + "\n".join(notices)
+    return text
