@@ -25,6 +25,17 @@ WEB_MAX_SEARCHES_PER_TURN = 3
 WEB_MAX_FETCHES_PER_TURN = 2
 WEB_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
+
+class FetchText(str):
+    """String result from fetch_url; failed fetches are empty with `.error` set."""
+
+    error: Optional[str]
+
+    def __new__(cls, text: str, error: Optional[str] = None):
+        obj = str.__new__(cls, text)
+        obj.error = error
+        return obj
+
 _RESULT_LINK_RE = re.compile(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
 _RESULT_SNIPPET_RE = re.compile(r'class="result__snippet"[^>]*>(.*?)</a>', re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -116,25 +127,27 @@ async def fetch_url(
     session: aiohttp.ClientSession,
     url: str,
     max_chars: Optional[int] = WEB_FETCH_MAX_CHARS,
-) -> str:
+) -> FetchText:
     """Fetches an http(s) page and returns its readable text. Returns "" on any failure (never raises).
 
+    Failed results are FetchText instances with `.error` describing the HTTP/runtime reason.
     Truncated results end with an explicit marker. max_chars=None returns the full extracted text
     still within the raw byte download cap.
     """
-    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
         logger.warning("Refusing to fetch non-HTTP URL: %r", url)
-        return ""
+        return FetchText("", f"unsupported URL scheme: {scheme or 'none'}")
     try:
         timeout = aiohttp.ClientTimeout(total=WEB_TIMEOUT_SEC)
         async with session.get(url, headers={"User-Agent": WEB_USER_AGENT}, timeout=timeout) as resp:
             if resp.status != 200:
                 logger.warning("Fetch of %r returned HTTP %s", url, resp.status)
-                return ""
+                return FetchText("", f"HTTP {resp.status}")
             content_type = (resp.headers.get("Content-Type") or "").lower()
             if "text/html" not in content_type and "text/" not in content_type:
                 logger.warning("Fetch of %r returned non-text content type %r", url, content_type)
-                return ""
+                return FetchText("", f"unsupported content type: {content_type or 'unknown'}")
             charset = resp.charset or "utf-8"
             # StreamReader.read(n) may return short reads, so accumulate until cap+1 bytes or EOF.
             # Reading one byte past the cap lets us detect truncation even when the body is exact.
@@ -152,8 +165,12 @@ async def fetch_url(
                 raw = raw[:WEB_FETCH_MAX_BYTES]
     except Exception as e:
         logger.warning("Failed to fetch %r: %s", url, e)
-        return ""
+        detail = str(e).strip()
+        reason = f"{type(e).__name__}: {detail}" if detail else type(e).__name__
+        return FetchText("", reason)
     text = html_to_text(raw.decode(charset, errors="replace"), max_chars=None)
+    if not text:
+        return FetchText("", "no readable text extracted")
     char_truncated = max_chars is not None and len(text) > max_chars
     if char_truncated:
         text = text[:max_chars]
@@ -170,4 +187,4 @@ async def fetch_url(
         )
     if notices:
         text = text + ("\n\n" if text else "") + "\n".join(notices)
-    return text
+    return FetchText(text)

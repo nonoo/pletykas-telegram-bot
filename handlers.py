@@ -1031,19 +1031,65 @@ class BotHandlers:
         memory_context = self.memory.format_for_context()
         sys_prompt = self.state.get_effective_system_prompt()
         tz_str = self.state.get_timezone()
+        is_watch = sched_type == "periodic" and str(entry.get("mode") or "").lower() == "watch"
+        fetch_failure: Optional[str] = None
+        notification_sent = False
 
         try:
-            logger.info("Generating scheduled reply for job '%s' (type=%s, chat=%s)...", schedule_id, sched_type, chat_id)
-            reply_text = await self.llm.generate_scheduled_reply(
-                system_prompt=sys_prompt,
-                memory_context=memory_context,
-                transcript=recent_transcript,
-                scheduled_description=sched_desc,
-                scheduled_type=sched_type,
-                timezone_str=tz_str,
-            )
+            logger.info("Generating scheduled reply for job '%s' (type=%s, watch=%s, chat=%s)...", schedule_id, sched_type, is_watch, chat_id)
+            if is_watch:
+                result = await self.llm.generate_scheduled_reply_result(
+                    system_prompt=sys_prompt,
+                    memory_context=memory_context,
+                    transcript=recent_transcript,
+                    scheduled_description=sched_desc,
+                    scheduled_type=sched_type,
+                    timezone_str=tz_str,
+                    watch_mode=True,
+                )
+                reply_text = result.text
+                fetch_failure = result.fetch_failure
+                if fetch_failure:
+                    reason = html.escape(fetch_failure, quote=False)
+                    lang = self.state.get_language().lower()
+                    hungarian = "hungarian" in lang or "magyar" in lang
+                    if hungarian:
+                        reply_text = (
+                            f"⚠️ Nem sikerült ellenőrizni a figyelt oldalt: {reason}. "
+                            "Az időzítő aktív marad, később újrapróbálom."
+                        )
+                    else:
+                        reply_text = (
+                            f"⚠️ I couldn't check the watched page: {reason}. "
+                            "The schedule stays active and I'll try again later."
+                        )
+                    self._log_debug_group_msg(
+                        "WATCH CHECK",
+                        f"Schedule ID: {schedule_id}\nStatus: fetch failed ({fetch_failure}); notifying group and keeping schedule",
+                    )
+                    logger.warning(
+                        "Conditional watch schedule '%s' fetch failed: %s",
+                        schedule_id,
+                        fetch_failure,
+                    )
+            else:
+                reply_text = await self.llm.generate_scheduled_reply(
+                    system_prompt=sys_prompt,
+                    memory_context=memory_context,
+                    transcript=recent_transcript,
+                    scheduled_description=sched_desc,
+                    scheduled_type=sched_type,
+                    timezone_str=tz_str,
+                    watch_mode=False,
+                )
 
             reply_text = sanitize_reply_text(reply_text) or None
+            if is_watch and not reply_text:
+                self._log_debug_group_msg(
+                    "WATCH CHECK",
+                    f"Schedule ID: {schedule_id}\nStatus: condition not met or page unavailable; staying silent",
+                )
+                logger.info("Conditional watch schedule '%s' stayed silent; keeping schedule.", schedule_id)
             if reply_text:
                 reply_text, poll_spec = self.llm.extract_poll(reply_text)
                 if reply_text and self._suppress_repeated_reply(reply_text, context):
@@ -1076,6 +1122,7 @@ class BotHandlers:
                                 logger.error("Failed to send scheduled reply message: %s", e_send)
 
                     if sent_msg:
+                        notification_sent = True
                         now_str = self.state.get_current_time_str()
                         reply_info = f" | Reply to msg ID: {target_msg_id}" if target_msg_id else ""
                         self._log_debug_group_msg(
@@ -1118,22 +1165,38 @@ class BotHandlers:
             self.state.remove_scheduled_reply(schedule_id)
             logger.info("Oneshot scheduled reply '%s' executed and removed from state", schedule_id)
         elif sched_type == "periodic":
-            now = self.state.get_current_time()
-            interval_rd = deserialize_interval(entry.get("interval_spec"))
-            try:
-                curr_target = datetime.fromisoformat(entry["target_time"])
-                if curr_target.tzinfo is None:
-                    curr_target = curr_target.replace(tzinfo=self.state.get_tzinfo())
-            except Exception:
-                curr_target = now
-            next_dt = curr_target + interval_rd
-            while next_dt <= now:
-                next_dt += interval_rd
-            self.state.update_scheduled_reply(schedule_id, {"target_time": next_dt.isoformat()})
-            updated_entry = self.state.get_scheduled_reply(schedule_id)
-            if updated_entry:
-                self.schedule_reply_job(context, updated_entry)
-            logger.info("Periodic scheduled reply '%s' rescheduled for %s", schedule_id, next_dt.isoformat())
+            if is_watch and notification_sent and not fetch_failure:
+                self.state.remove_scheduled_reply(schedule_id)
+                self._log_debug_group_msg(
+                    "WATCH CHECK",
+                    f"Schedule ID: {schedule_id}\nStatus: condition met; notification sent and schedule removed",
+                )
+                logger.info("Conditional watch schedule '%s' notified and removed from state", schedule_id)
+            else:
+                if is_watch and fetch_failure:
+                    logger.info(
+                        "Conditional watch schedule '%s' kept after fetch failure (failure notice sent=%s).",
+                        schedule_id,
+                        notification_sent,
+                    )
+                elif is_watch:
+                    logger.info("Conditional watch schedule '%s' did not notify; keeping for retry.", schedule_id)
+                now = self.state.get_current_time()
+                interval_rd = deserialize_interval(entry.get("interval_spec"))
+                try:
+                    curr_target = datetime.fromisoformat(entry["target_time"])
+                    if curr_target.tzinfo is None:
+                        curr_target = curr_target.replace(tzinfo=self.state.get_tzinfo())
+                except Exception:
+                    curr_target = now
+                next_dt = curr_target + interval_rd
+                while next_dt <= now:
+                    next_dt += interval_rd
+                self.state.update_scheduled_reply(schedule_id, {"target_time": next_dt.isoformat()})
+                updated_entry = self.state.get_scheduled_reply(schedule_id)
+                if updated_entry:
+                    self.schedule_reply_job(context, updated_entry)
+                logger.info("Periodic scheduled reply '%s' rescheduled for %s", schedule_id, next_dt.isoformat())
 
         self.state.debug_log.cap()
 
@@ -2890,6 +2953,7 @@ class BotHandlers:
                 action = schedule_spec.get("action")
                 if action == "create":
                     sched_type = schedule_spec.get("type", "oneshot")
+                    sched_mode = str(schedule_spec.get("mode") or "").strip().lower()
                     time_str = schedule_spec.get("time") or schedule_spec.get("start") or ""
                     interval_str = schedule_spec.get("interval") if sched_type == "periodic" else None
                     interval_spec = None
@@ -2929,6 +2993,8 @@ class BotHandlers:
                         "description": schedule_spec.get("description", "").strip(),
                         "created_at": now.isoformat(),
                     }
+                    if sched_type == "periodic" and sched_mode == "watch":
+                        sched_entry["mode"] = "watch"
                     self.state.add_scheduled_reply(sched_entry)
                     self.schedule_reply_job(context, sched_entry)
                     logger.info("Registered and scheduled reply job: %s (type=%s, target=%s)", sched_entry["id"], sched_type, sched_entry["target_time"])
@@ -2977,6 +3043,16 @@ class BotHandlers:
                         desc = schedule_spec.get("description", "").strip()
                         if desc:
                             updates["description"] = desc
+
+                        new_mode = str(schedule_spec.get("mode") or "").strip().lower()
+                        if new_mode and sched_type == "periodic":
+                            if new_mode == "watch":
+                                updates["mode"] = "watch"
+                            elif new_mode in ("normal", "periodic", "none", "off"):
+                                existing.pop("mode", None)
+                                updates["mode"] = None
+                            else:
+                                logger.warning("Ignoring unknown schedule mode '%s' for schedule '%s'", new_mode, sched_id)
 
                         if updates:
                             self.state.update_scheduled_reply(sched_id, updates)
@@ -4110,11 +4186,14 @@ class BotHandlers:
                 desc = html.escape(str(r.get("description", "")))
                 if s_type == "periodic":
                     interval = html.escape(str(r.get("interval_str", "")))
+                    watch_line = ""
+                    if str(r.get("mode", "")).lower() == "watch":
+                        watch_line = "\n  <b>Mode:</b> watch (silent unless condition is met; auto-deletes after notification)"
                     lines.append(
                         f"\n• <b>ID:</b> <code>{s_id}</code>\n"
                         f"  <b>Type:</b> periodic (every {interval})\n"
                         f"  <b>Next:</b> <code>{t_time}</code>\n"
-                        f"  <b>Task:</b> {desc}"
+                        f"  <b>Task:</b> {desc}{watch_line}"
                     )
                 else:
                     lines.append(

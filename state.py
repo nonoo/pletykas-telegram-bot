@@ -816,7 +816,13 @@ class StateManager:
             desc = r.get("description", "")
             if s_type == "periodic":
                 interval = r.get("interval_str", "")
-                lines.append(f"- ID: {s_id} | Type: periodic | Next: {t_time} | Interval: {interval} | Description: {desc}")
+                watch_suffix = ""
+                if str(r.get("mode", "")).lower() == "watch":
+                    watch_suffix = " | Mode: watch (silent unless condition met; auto-delete after notification)"
+                lines.append(
+                    f"- ID: {s_id} | Type: periodic | Next: {t_time} | Interval: {interval} | "
+                    f"Description: {desc}{watch_suffix}"
+                )
             else:
                 lines.append(f"- ID: {s_id} | Type: oneshot | Due: {t_time} | Description: {desc}")
         return "\n".join(lines)

@@ -130,14 +130,45 @@ async def test_web_search_returns_empty_on_non_200():
 @pytest.mark.asyncio
 async def test_fetch_url_rejects_non_http_scheme():
     session = _StubSession(_FakeResponse(200, "irrelevant"))
-    assert await fetch_url(session, "ftp://example.com/file") == ""
+    result = await fetch_url(session, "ftp://example.com/file")
+    assert result == ""
+    assert "unsupported URL scheme: ftp" in result.error
     assert session.get_calls == []
 
 
 @pytest.mark.asyncio
 async def test_fetch_url_returns_empty_for_non_text_content():
     session = _StubSession(_FakeFetchResponse(200, b"\x00\x01\x02", content_type="application/octet-stream"))
-    assert await fetch_url(session, "https://example.com/data.bin") == ""
+    result = await fetch_url(session, "https://example.com/data.bin")
+    assert result == ""
+    assert "unsupported content type: application/octet-stream" in result.error
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_reports_http_error_status():
+    session = _StubSession(_FakeFetchResponse(404, b"not found"))
+    result = await fetch_url(session, "https://example.com/missing")
+    assert result == ""
+    assert result.error == "HTTP 404"
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_reports_runtime_exception_reason():
+    class _FailingSession:
+        def get(self, url, **kwargs):
+            raise ConnectionError("connection refused")
+
+    result = await fetch_url(_FailingSession(), "https://example.com/page")
+    assert result == ""
+    assert result.error == "ConnectionError: connection refused"
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_reports_empty_page_as_failure():
+    session = _StubSession(_FakeFetchResponse(200, b"<html><script>only js</script></html>"))
+    result = await fetch_url(session, "https://example.com/empty")
+    assert result == ""
+    assert result.error == "no readable text extracted"
 
 
 @pytest.mark.asyncio

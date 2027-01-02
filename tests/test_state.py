@@ -405,6 +405,23 @@ def test_state_scheduled_replies_crud_and_persistence():
         assert "Interval: 1 month" in context
         assert "Monthly retro" in context
 
+        # Conditional watch mode is shown in the model-facing schedule context.
+        s_id3 = sm.add_scheduled_reply({
+            "id": "sched_watch",
+            "type": "periodic",
+            "target_msg_id": None,
+            "target_time": "2026-10-01T10:00:00+00:00",
+            "interval_str": "1 hour",
+            "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+            "description": "Check https://example.com/news and notify when the 2027 date is announced",
+            "mode": "watch",
+            "created_at": "2026-09-26T12:00:00+00:00",
+        })
+        context = sm.format_scheduled_replies_context()
+        assert s_id3 in context
+        assert "Mode: watch" in context
+        assert "auto-delete after notification" in context
+
         # Update
         updated = sm.update_scheduled_reply("sched_1001", {"target_time": "2026-09-27T10:00:00+00:00"})
         assert updated is True
@@ -414,21 +431,23 @@ def test_state_scheduled_replies_crud_and_persistence():
         # Reload from disk and verify persistence
         sm2 = StateManager(sf)
         sm2.load()
-        assert len(sm2.get_scheduled_replies()) == 2
+        assert len(sm2.get_scheduled_replies()) == 3
         assert sm2.get_scheduled_reply("sched_1001")["target_time"] == "2026-09-27T10:00:00+00:00"
+        assert sm2.get_scheduled_reply("sched_watch")["mode"] == "watch"
 
         # Remove
         removed = sm2.remove_scheduled_reply("sched_1001")
         assert removed is True
-        assert len(sm2.get_scheduled_replies()) == 1
+        assert len(sm2.get_scheduled_replies()) == 2
         assert sm2.get_scheduled_reply("sched_1001") is None
         assert sm2.remove_scheduled_reply("sched_1001") is False
 
         # Reload again
         sm3 = StateManager(sf)
         sm3.load()
-        assert len(sm3.get_scheduled_replies()) == 1
+        assert len(sm3.get_scheduled_replies()) == 2
         assert sm3.get_scheduled_reply(s_id2) is not None
+        assert sm3.get_scheduled_reply("sched_watch") is not None
 
 
 def test_state_scheduled_replies_migration():

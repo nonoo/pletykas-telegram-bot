@@ -11,7 +11,7 @@ import pytest
 
 from deepmem import DeepMemoryIndex
 from handlers import BotHandlers, _compute_archive_candidates, _detect_requested_media_kind, is_repeated_message, normalize_message_text
-from llm import LLMClient, ImageSafetyBlockedError, VideoSafetyBlockedError
+from llm import LLMClient, ImageSafetyBlockedError, ScheduledReplyResult, VideoSafetyBlockedError
 from memory import MemoryManager
 from params import Params
 from state import StateManager
@@ -2461,6 +2461,260 @@ async def test_scheduled_reply_callback_oneshot_and_periodic(test_setup):
     updated_p = s.get_scheduled_reply(p_id)
     assert updated_p is not None
     assert datetime.fromisoformat(updated_p["target_time"]) > s.get_current_time()
+
+
+@pytest.mark.asyncio
+async def test_execute_evaluation_with_watch_schedule(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=2201))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    watch_description = (
+        "Check https://www.gerecse50.hu/gerecse-50 every day and notify the group if this year's "
+        "tour date is available; otherwise stay silent."
+    )
+    watch_spec = {
+        "action": "create",
+        "type": "periodic",
+        "time": "",
+        "interval": "1d",
+        "start": "",
+        "mode": "watch",
+        "description": watch_description,
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=("Figyelem az oldalt!", None, None, watch_spec))):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1234)
+
+    replies = s.get_scheduled_replies()
+    assert len(replies) == 1
+    created = replies[0]
+    assert created["type"] == "periodic"
+    assert created["mode"] == "watch"
+    assert created["description"] == watch_description
+    assert mock_context.job_queue.run_once.call_count == 1
+
+    # Ordinary periodic schedules do not get watch mode.
+    normal_spec = dict(watch_spec, mode="", description="Daily standup reminder")
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=("Beállítva!", None, None, normal_spec))):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1235)
+    normal = [r for r in s.get_scheduled_replies() if r["id"] != created["id"]][0]
+    assert "mode" not in normal
+
+    # Rescheduling can update the description and enable watch mode.
+    reschedule_spec = {
+        "action": "reschedule",
+        "schedule_id": normal["id"],
+        "time": "",
+        "interval": "2 days",
+        "start": "",
+        "mode": "watch",
+        "description": "Check the page every two days and notify when it changes",
+    }
+    with patch.object(llm, "evaluate_and_reply", AsyncMock(return_value=("Frissítve!", None, None, reschedule_spec))):
+        await handlers._execute_evaluation(mock_context, p.group_chat_id, is_direct_trigger=True, trigger_msg_id=1237)
+    updated = s.get_scheduled_reply(normal["id"])
+    assert updated is not None
+    assert updated["mode"] == "watch"
+    assert updated["description"] == "Check the page every two days and notify when it changes"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_reply_callback_watch_silent_keeps_schedule(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=5101))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    now = s.get_current_time()
+    p_id = s.add_scheduled_reply({
+        "id": "sched_watch_silent",
+        "type": "periodic",
+        "target_msg_id": 42,
+        "target_time": now.isoformat(),
+        "interval_str": "1 hour",
+        "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+        "description": "Check https://example.com/page and notify if the date appears; otherwise stay silent",
+        "mode": "watch",
+        "created_at": now.isoformat(),
+    })
+    job_mock = MagicMock()
+    job_mock.data = {"schedule_id": p_id}
+    mock_context.job = job_mock
+
+    with patch.object(
+        llm,
+        "generate_scheduled_reply_result",
+        AsyncMock(return_value=ScheduledReplyResult(text=None)),
+    ) as mock_gen:
+        await handlers._scheduled_reply_callback(mock_context)
+
+    mock_gen.assert_awaited_once()
+    assert mock_gen.call_args.kwargs["watch_mode"] is True
+    mock_bot.send_message.assert_not_awaited()
+    updated = s.get_scheduled_reply(p_id)
+    assert updated is not None
+    assert datetime.fromisoformat(updated["target_time"]) > now
+    mock_context.job_queue.run_once.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_reply_callback_watch_reply_notifies_and_deletes(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=5102))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    now = s.get_current_time()
+    p_id = s.add_scheduled_reply({
+        "id": "sched_watch_match",
+        "type": "periodic",
+        "target_msg_id": 43,
+        "target_time": now.isoformat(),
+        "interval_str": "1 hour",
+        "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+        "description": "Check https://example.com/page and notify if the date appears; otherwise stay silent",
+        "mode": "watch",
+        "created_at": now.isoformat(),
+    })
+    job_mock = MagicMock()
+    job_mock.data = {"schedule_id": p_id}
+    mock_context.job = job_mock
+
+    with patch.object(
+        llm,
+        "generate_scheduled_reply_result",
+        AsyncMock(return_value=ScheduledReplyResult(text="Megjelent a hír! 🎉")),
+    ) as mock_gen:
+        await handlers._scheduled_reply_callback(mock_context)
+
+    mock_bot.send_message.assert_awaited_once()
+    assert mock_bot.send_message.call_args.kwargs["reply_to_message_id"] == 43
+    assert "Megjelent a hír" in mock_bot.send_message.call_args.kwargs["text"]
+    assert s.get_scheduled_reply(p_id) is None
+    mock_context.job_queue.run_once.assert_not_called()
+    mock_gen.assert_awaited_once()
+    assert mock_gen.call_args.kwargs["watch_mode"] is True
+
+
+@pytest.mark.asyncio
+async def test_scheduled_reply_callback_watch_notifies_fetch_failure_and_keeps_schedule(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=5103))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    now = s.get_current_time()
+    p_id = s.add_scheduled_reply({
+        "id": "sched_watch_fetch_fail",
+        "type": "periodic",
+        "target_msg_id": 45,
+        "target_time": now.isoformat(),
+        "interval_str": "1 hour",
+        "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+        "description": "Check https://example.com/page and notify if the date appears; otherwise stay silent",
+        "mode": "watch",
+        "created_at": now.isoformat(),
+    })
+    job_mock = MagicMock()
+    job_mock.data = {"schedule_id": p_id}
+    mock_context.job = job_mock
+
+    with patch.object(
+        llm,
+        "generate_scheduled_reply_result",
+        AsyncMock(return_value=ScheduledReplyResult(
+            text=None,
+            fetch_failure="https://example.com/page: HTTP 404",
+        )),
+    ) as mock_gen:
+        await handlers._scheduled_reply_callback(mock_context)
+
+    mock_gen.assert_awaited_once()
+    assert mock_gen.call_args.kwargs["watch_mode"] is True
+    mock_bot.send_message.assert_awaited_once()
+    sent_text = mock_bot.send_message.call_args.kwargs["text"]
+    assert "couldn't check the watched page" in sent_text
+    assert "HTTP 404" in sent_text
+    assert "schedule stays active" in sent_text
+    updated = s.get_scheduled_reply(p_id)
+    assert updated is not None
+    assert datetime.fromisoformat(updated["target_time"]) > now
+    mock_context.job_queue.run_once.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_reply_callback_watch_keeps_schedule_on_failed_delivery(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_bot = MagicMock()
+    mock_bot.id = 9999
+    mock_bot.first_name = "Pletykas"
+    mock_bot.send_message = AsyncMock(side_effect=RuntimeError("Telegram unavailable"))
+    mock_context = MagicMock(bot=mock_bot, job_queue=MagicMock())
+
+    now = s.get_current_time()
+    p_id = s.add_scheduled_reply({
+        "id": "sched_watch_retry",
+        "type": "periodic",
+        "target_msg_id": 44,
+        "target_time": now.isoformat(),
+        "interval_str": "1 hour",
+        "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+        "description": "Check https://example.com/page and notify if the date appears; otherwise stay silent",
+        "mode": "watch",
+        "created_at": now.isoformat(),
+    })
+    job_mock = MagicMock()
+    job_mock.data = {"schedule_id": p_id}
+    mock_context.job = job_mock
+
+    with patch.object(
+        llm,
+        "generate_scheduled_reply_result",
+        AsyncMock(return_value=ScheduledReplyResult(text="Megjelent!")),
+    ):
+        await handlers._scheduled_reply_callback(mock_context)
+
+    updated = s.get_scheduled_reply(p_id)
+    assert updated is not None
+    assert datetime.fromisoformat(updated["target_time"]) > now
+    mock_context.job_queue.run_once.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cmd_scheduled_displays_watch_mode(test_setup):
+    p, s, m, llm, handlers = test_setup
+    mock_msg = MagicMock()
+    mock_msg.reply_text = AsyncMock()
+    mock_update = MagicMock()
+    mock_update.effective_user = MagicMock(id=p.admin_user_ids[0])
+    mock_update.effective_chat = MagicMock(type="private")
+    mock_update.effective_message = mock_msg
+    mock_context = MagicMock(args=[], job_queue=MagicMock())
+    now = s.get_current_time()
+    s.add_scheduled_reply({
+        "id": "sched_watch_display",
+        "type": "periodic",
+        "target_time": (now + timedelta(hours=1)).isoformat(),
+        "interval_str": "1 hour",
+        "interval_spec": {"years": 0, "months": 0, "days": 0, "hours": 1, "minutes": 0, "seconds": 0},
+        "description": "Check the page and announce when available",
+        "mode": "watch",
+        "created_at": now.isoformat(),
+    })
+    await handlers.cmd_scheduled(mock_update, mock_context)
+    text = mock_msg.reply_text.call_args[0][0]
+    assert "periodic (every 1 hour)" in text
+    assert "Mode:</b> watch" in text
+    assert "auto-deletes after notification" in text
 
 
 @pytest.mark.asyncio

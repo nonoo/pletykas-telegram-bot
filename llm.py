@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
@@ -42,6 +43,17 @@ from webtools import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TOKENS = 200_000
+
+
+@dataclass
+class ScheduledReplyResult:
+    """Result of a scheduled reply generation.
+
+    `fetch_failure` is set in watch mode when a requested page fetch failed; callers should
+    notify the group with the reason and keep the schedule active.
+    """
+    text: Optional[str] = None
+    fetch_failure: Optional[str] = None
 
 # OpenRouter app attribution (shown in OpenRouter logs/rankings); sent only to openrouter.ai API bases.
 OPENROUTER_APP_REFERER = "https://github.com/nonoo/pletykas-telegram-bot/"
@@ -1321,6 +1333,7 @@ class LLMClient:
             time_val = ""
             interval_val = ""
             start_val = ""
+            mode_val = ""
             body_id = ""
             desc_lines: List[str] = []
             current_key = None
@@ -1341,6 +1354,9 @@ class LLMClient:
                 elif re.match(r"^Start:\s*", line_s, re.IGNORECASE):
                     start_val = re.sub(r"^Start:\s*", "", line_s, flags=re.IGNORECASE).strip()
                     current_key = "start"
+                elif re.match(r"^Mode:\s*", line_s, re.IGNORECASE):
+                    mode_val = re.sub(r"^Mode:\s*", "", line_s, flags=re.IGNORECASE).strip()
+                    current_key = "mode"
                 elif re.match(r"^Description:\s*", line_s, re.IGNORECASE):
                     desc_lines.append(re.sub(r"^Description:\s*", "", line_s, flags=re.IGNORECASE).strip())
                     current_key = "desc"
@@ -1352,6 +1368,7 @@ class LLMClient:
                 "time": time_val,
                 "interval": interval_val,
                 "start": start_val,
+                "mode": mode_val,
                 "description": " ".join([l for l in desc_lines if l]).strip(),
             }
 
@@ -1374,6 +1391,7 @@ class LLMClient:
                     "time": fields["time"],
                     "interval": fields["interval"],
                     "start": fields["start"],
+                    "mode": fields["mode"],
                     "description": fields["description"],
                 }
             return text_cleaned, None
@@ -1402,6 +1420,7 @@ class LLMClient:
                 "time": fields["time"],
                 "interval": fields["interval"],
                 "start": fields["start"],
+                "mode": fields["mode"],
                 "description": fields["description"],
             }
 
@@ -1533,12 +1552,13 @@ class LLMClient:
         )
         return "\n\n".join(sections)
 
-    async def _run_web_tools(
+    async def _run_web_tools_detailed(
         self, queries: List[str], urls: List[Tuple[str, bool]]
-    ) -> str:
-        """Executes web searches and page fetches, returning a formatted results block."""
+    ) -> Tuple[str, List[Tuple[str, str]]]:
+        """Executes web tools and returns (formatted results block, fetch failures)."""
         session = await self._get_session()
         sections: List[str] = []
+        fetch_failures: List[Tuple[str, str]] = []
         for query in queries[:WEB_MAX_SEARCHES_PER_TURN]:
             results = await web_search(session, query)
             if not results:
@@ -1557,9 +1577,21 @@ class LLMClient:
                 if full
                 else await fetch_url(session, url)
             )
-            sections.append(f"Content of {url}:\n{content}" if content else f"Could not fetch {url}.")
+            if content:
+                sections.append(f"Content of {url}:\n{content}")
+            else:
+                error = getattr(content, "error", None) or "unknown error"
+                fetch_failures.append((url, str(error)))
+                sections.append(f"Could not fetch {url}: {error}.")
         block = "\n\n".join(sections)
         self._log_debug_payload("WEB TOOL RESULTS", block)
+        return block, fetch_failures
+
+    async def _run_web_tools(
+        self, queries: List[str], urls: List[Tuple[str, bool]]
+    ) -> str:
+        """Executes web searches and page fetches, returning a formatted results block."""
+        block, _ = await self._run_web_tools_detailed(queries, urls)
         return block
 
     def _build_trigger_instruction(self, is_direct_trigger: bool, talkativeness: int) -> str:
@@ -1669,8 +1701,15 @@ Output a schedule block:
 <SCHEDULE:periodic>
 Interval: <recurrence interval e.g. '30m', '12h', '1d', '3 days', '2 weeks', '1 month', '3 months', '1 year'>
 Start: <optional first execution time 'YYYY-MM-DD HH:MM:SS' or relative offset>
+Mode: <optional; write 'watch' for a conditional check that stays silent until its condition is met, then notifies once and deletes the schedule; omit for ordinary periodic reminders>
 Description: <Comprehensive instruction detailing what to say or check periodically>
 </SCHEDULE:periodic>
+
+CONDITIONAL WATCH RULES:
+- If the user asks to periodically check a web page (or other current information) and notify the group only when some condition/question is satisfied — for example "notify me if the new tour date appears" or "szólj, ha kikerül az idei dátum" — include `Mode: watch` and put the full task in Description: include the URL, the question/condition to evaluate, and what to tell the group when it is met.
+- When a watch task fires, you will be able to request the page with `<FETCH_URL:...>` and inspect the result before deciding. If the condition is not met or the result is unclear, output exactly `<NO_REPLY>` — nothing is sent and the schedule stays active. If the page fetch fails (HTTP or runtime error), the bot notifies the group with the error reason and keeps the schedule active. If the condition is met, write the notification in character; the bot sends it and automatically deletes the schedule.
+- Do NOT ask the user for an exact target phrase for a watch; put their natural-language question/condition in Description so you can evaluate it when the task fires.
+- Do NOT use `Mode: watch` for ordinary periodic messages/reminders that should keep firing and sending on every interval.
 
 3. To move, reschedule, postpone, or modify an active scheduled reminder or task (refer to the IDs in [Active Scheduled Reminders & Tasks]):
 Use the exact schedule_id from [Active Scheduled Reminders & Tasks] and output:
@@ -1678,7 +1717,7 @@ Use the exact schedule_id from [Active Scheduled Reminders & Tasks] and output:
 Time: <new execution time: ISO datetime 'YYYY-MM-DD HH:MM:SS', time 'HH:MM', or relative offset e.g. '+1 day', '+2h', 'in 30m'>
 Description: <optional updated task description; omit to keep the existing description unchanged>
 </SCHEDULE:reschedule:schedule_id>
-For periodic schedules, you may also include an Interval: field to change the recurrence interval.
+For periodic schedules, you may also include an Interval: field to change the recurrence interval, or `Mode: watch` to turn it into a conditional watch.
 When moving an existing reminder to another day, preserve its original time of day (use the Due/Next time shown above and add the requested days) unless the user specifies a different time. Use the Current Time below to compute an absolute datetime when needed. Example: if Due is 2026-12-21T21:55:00+01:00 and the user asks to move it to tomorrow, output Time: 2026-12-22 21:55:00.
 NEVER cancel an existing schedule when the user asks to move/postpone/reschedule/change it — use <SCHEDULE:reschedule:schedule_id> so the reminder is preserved and re-timed.
 
@@ -1687,7 +1726,7 @@ Output:
 <SCHEDULE:cancel:schedule_id>
 
 IMPORTANT: In the SAME turn, write your normal in-character reply to the user confirming that you scheduled, rescheduled, or canceled the reminder! Never leave the reply empty when scheduling, rescheduling, or canceling.
-CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Time:', 'Interval:', 'Start:', 'Description:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
+CRITICAL PROTOCOL RULE: You MUST always keep the exact English field keywords 'Time:', 'Interval:', 'Start:', 'Mode:', 'Description:' and tag names verbatim. NEVER translate these field labels into Hungarian or any other language."""
 
 
         forget_section = """[Forgetting & Memory Clearing Capability]
@@ -2779,7 +2818,7 @@ Timezone: {timezone_str}"""
             logger.error("Error generating spontaneous message: %s", e)
             return None
 
-    async def generate_scheduled_reply(
+    async def generate_scheduled_reply_result(
         self,
         system_prompt: str,
         memory_context: str,
@@ -2787,10 +2826,27 @@ Timezone: {timezone_str}"""
         scheduled_description: str,
         scheduled_type: str,
         timezone_str: str,
-    ) -> Optional[str]:
-        """Generates a scheduled reply message based on a previously set reminder or check."""
+        watch_mode: bool = False,
+    ) -> ScheduledReplyResult:
+        """Generates a scheduled reply and returns text plus any watch-mode fetch failure."""
         current_time_str = self.state.get_current_time_str()
         scheduled_context = self.state.format_scheduled_replies_context()
+        watch_notice = ""
+        watch_section = ""
+        if watch_mode:
+            watch_notice = (
+                "\nThis is a conditional watch task. Use the web tools if you need current page "
+                "information before deciding; if the condition is not met, stay silent with <NO_REPLY>."
+            )
+            watch_section = """
+
+[Conditional Watch Mode]
+This periodic task is a conditional watch and must be evaluated against current information.
+- If the task requires checking a page, request it with `<FETCH_URL:https://...>` in this turn (use the `full` flag if needed); the tool results will be returned to you before your final answer.
+- Evaluate the page text against the question/condition in the Task Description.
+- If the condition is NOT met or the page does not clearly confirm it, output exactly `<NO_REPLY>`. Nothing will be sent to the group and the schedule stays active.
+- If a requested page fetch fails, the bot will notify the group with the error reason and keep the schedule active automatically; you do not need to handle that failure in a reply.
+- If the condition is met, write the notification in character for the group. The schedule is deleted automatically after the notification is sent."""
 
         prompt = f"""[System Prompt]
 {system_prompt}
@@ -2801,7 +2857,7 @@ Timezone: {timezone_str}"""
 [Instruction]
 A previously scheduled reminder or check has triggered. Deliver your message, reminder, or conversational contribution to the Telegram group chat based on the task description below.
 Speak naturally in character as Pletykas, matching the ongoing tone and language of the group.
-Do not mention timers, automation, scheduled jobs, or AI mechanisms. Speak directly and naturally as a group member fulfilling what was promised or checking in.
+Do not mention timers, automation, scheduled jobs, or AI mechanisms. Speak directly and naturally as a group member fulfilling what was promised or checking in.{watch_notice}
 
 [Active Scheduled Reminders & Tasks]
 {scheduled_context}
@@ -2816,6 +2872,7 @@ Do not mention timers, automation, scheduled jobs, or AI mechanisms. Speak direc
 Type: {scheduled_type}
 Task Description:
 {scheduled_description}
+{watch_section}
 
 [Context Information]
 Current Time: {current_time_str}
@@ -2854,21 +2911,65 @@ Timezone: {timezone_str}"""
             # Web tool round: execute <WEB_SEARCH:...> / <FETCH_URL:...> tags if the model requested tools
             _, tool_queries, tool_urls = self._extract_web_tools(raw_response)
             if tool_queries or tool_urls:
-                tool_results = await self._run_web_tools(tool_queries, tool_urls)
+                if watch_mode:
+                    tool_results, fetch_failures = await self._run_web_tools_detailed(tool_queries, tool_urls)
+                    if fetch_failures:
+                        failure_text = "; ".join(
+                            f"{url}: {reason}" for url, reason in fetch_failures
+                        )
+                        logger.warning("Watch page fetch failed: %s", failure_text)
+                        return ScheduledReplyResult(text=None, fetch_failure=failure_text)
+                else:
+                    tool_results = await self._run_web_tools(tool_queries, tool_urls)
+                if watch_mode:
+                    followup_instruction = (
+                        "The tool results above answer your tool request. Evaluate the conditional "
+                        "watch against the page results and the Task Description. If the condition is "
+                        "met, write your normal in-character notification to the group incorporating "
+                        "them. If it is not met or is unclear, output exactly "
+                        "<NO_REPLY>. Do NOT output any further <WEB_SEARCH:...> or <FETCH_URL:...> "
+                        "tags in this turn."
+                    )
+                else:
+                    followup_instruction = (
+                        "The tool results above answer your tool request. "
+                        "Now write your normal in-character reply to the group incorporating them. "
+                        "Do NOT output any further <WEB_SEARCH:...> or <FETCH_URL:...> tags in this turn."
+                    )
                 followup_prompt = (
                     f"{prompt}\n\n[Web Tool Results]\n{tool_results}\n\n"
-                    "[Instruction]\nThe tool results above answer your tool request. "
-                    "Now write your normal in-character reply to the group incorporating them. "
-                    "Do NOT output any further <WEB_SEARCH:...> or <FETCH_URL:...> tags in this turn."
+                    f"[Instruction]\n{followup_instruction}"
                 )
                 raw_response, p_tokens, c_tokens = await _dispatch(followup_prompt)
 
             res, _ = strip_decision_tags(raw_response)
             res = _WEB_TOOL_TAG_RE.sub("", res).strip()
-            return res if res else None
+            return ScheduledReplyResult(text=res if res else None)
         except Exception as e:
             logger.error("Error generating scheduled reply: %s", e)
-            return None
+            return ScheduledReplyResult()
+
+    async def generate_scheduled_reply(
+        self,
+        system_prompt: str,
+        memory_context: str,
+        transcript: str,
+        scheduled_description: str,
+        scheduled_type: str,
+        timezone_str: str,
+        watch_mode: bool = False,
+    ) -> Optional[str]:
+        """Generates a scheduled reply message (backward-compatible text-only wrapper)."""
+        result = await self.generate_scheduled_reply_result(
+            system_prompt=system_prompt,
+            memory_context=memory_context,
+            transcript=transcript,
+            scheduled_description=scheduled_description,
+            scheduled_type=scheduled_type,
+            timezone_str=timezone_str,
+            watch_mode=watch_mode,
+        )
+        return result.text
 
     async def curate_memory(
         self,

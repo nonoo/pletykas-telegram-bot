@@ -1548,11 +1548,37 @@ extra context line
     assert spec6["interval"] == "3 days"
     assert spec6["description"] == "Updated check extra context line"
 
-    # 7. No schedule
-    text7 = "Csak egy sima üzenet."
+    # 7. Periodic conditional-watch schedule with Mode: watch
+    text7 = """<SCHEDULE:periodic>
+Interval: 1h
+Mode: watch
+Description: Check https://www.gerecse50.hu/gerecse-50 and notify the group if this year's tour date is available; otherwise stay silent.
+</SCHEDULE:periodic>"""
     cleaned7, spec7 = client._extract_schedule(text7)
-    assert cleaned7 == "Csak egy sima üzenet."
-    assert spec7 is None
+    assert cleaned7 == ""
+    assert spec7 is not None
+    assert spec7["action"] == "create"
+    assert spec7["type"] == "periodic"
+    assert spec7["interval"] == "1h"
+    assert spec7["mode"] == "watch"
+    assert "this year's tour date" in spec7["description"]
+
+    # 8. Reschedule can enable watch mode
+    text8 = """<SCHEDULE:reschedule:sched_watch>
+Mode: watch
+</SCHEDULE:reschedule:sched_watch>"""
+    cleaned8, spec8 = client._extract_schedule(text8)
+    assert cleaned8 == ""
+    assert spec8 is not None
+    assert spec8["action"] == "reschedule"
+    assert spec8["schedule_id"] == "sched_watch"
+    assert spec8["mode"] == "watch"
+
+    # 9. No schedule
+    text9 = "Csak egy sima üzenet."
+    cleaned9, spec9 = client._extract_schedule(text9)
+    assert cleaned9 == "Csak egy sima üzenet."
+    assert spec9 is None
 
 
 def test_schedule_prompt_supports_reschedule():
@@ -1562,6 +1588,11 @@ def test_schedule_prompt_supports_reschedule():
     assert "<SCHEDULE:reschedule:schedule_id>" in static
     assert "NEVER cancel an existing schedule" in static
     assert "preserve its original time of day" in static
+    assert "Mode: watch" in static
+    assert "Conditional Watch" not in static  # execution-only prompt, not static schedule instructions
+    assert "CONDITIONAL WATCH RULES:" in static
+    assert "automatically deletes the schedule" in static
+    assert "Do NOT ask the user for an exact target phrase" in static
 
 
 @pytest.mark.asyncio
@@ -1623,6 +1654,134 @@ async def test_generate_scheduled_reply():
         assert "[Scheduled Task Execution]" in captured_prompt
         assert "Type: oneshot" in captured_prompt
         assert "Szólj Bélának hogy indul a busz" in captured_prompt
+        assert "[Conditional Watch Mode]" not in captured_prompt
+
+    captured_prompt = None
+    with patch.object(client, "_call_genai", AsyncMock(side_effect=mock_call_genai)):
+        await client.generate_scheduled_reply(
+            system_prompt="System prompt test",
+            memory_context="Memory test",
+            transcript="Transcript test",
+            scheduled_description="Check https://example.com/news and notify if registration opened",
+            scheduled_type="periodic",
+            timezone_str="Europe/Budapest",
+            watch_mode=True,
+        )
+        assert captured_prompt is not None
+        assert "[Conditional Watch Mode]" in captured_prompt
+        assert "Check https://example.com/news" in captured_prompt
+        assert "<FETCH_URL:https://...>" in captured_prompt
+        assert "output exactly `<NO_REPLY>`" in captured_prompt
+
+
+@pytest.mark.asyncio
+async def test_generate_scheduled_reply_watch_mode_runs_web_tool_round_and_can_stay_silent():
+    p = Params()
+    p.model_name = "gemini-2.5-flash"
+    p.model_api_base = ""
+    s = StateManager("test.json")
+    client = LLMClient(p, s)
+
+    prompts = []
+
+    async def mock_call_genai(api_key, model_name, contents, **kwargs):
+        prompts.append(contents[0])
+        if len(prompts) == 1:
+            return "<FETCH_URL:https://example.com/page>", 10, 5
+        return "<NO_REPLY>", 20, 10
+
+    with patch.object(client, "_call_genai", AsyncMock(side_effect=mock_call_genai)), \
+         patch.object(client, "_run_web_tools_detailed", AsyncMock(return_value=("Content of https://example.com/page:\nNo date yet", []))) as mock_tools:
+        reply = await client.generate_scheduled_reply(
+            system_prompt="System prompt test",
+            memory_context="",
+            transcript="",
+            scheduled_description="Check https://example.com/page every day; notify if the new date appears, otherwise stay silent",
+            scheduled_type="periodic",
+            timezone_str="Europe/Budapest",
+            watch_mode=True,
+        )
+
+    assert reply is None
+    assert len(prompts) == 2
+    assert "[Conditional Watch Mode]" in prompts[0]
+    assert "evaluate the conditional watch" in prompts[1].lower()
+    assert "No date yet" in prompts[1]
+    assert "output exactly `<NO_REPLY>`" in prompts[1]
+    mock_tools.assert_awaited_once_with([], [("https://example.com/page", False)])
+
+    prompts.clear()
+
+    async def mock_call_genai_match(api_key, model_name, contents, **kwargs):
+        prompts.append(contents[0])
+        if len(prompts) == 1:
+            return "<FETCH_URL:https://example.com/page>", 10, 5
+        return "Végre kikerült a 2027-es dátum! 🎉", 20, 10
+
+    with patch.object(client, "_call_genai", AsyncMock(side_effect=mock_call_genai_match)), \
+         patch.object(client, "_run_web_tools_detailed", AsyncMock(return_value=("Content of https://example.com/page:\nIndulás 2027. április 17.", []))):
+        reply = await client.generate_scheduled_reply(
+            system_prompt="System prompt test",
+            memory_context="",
+            transcript="",
+            scheduled_description="Check https://example.com/page every day; notify if the new date appears, otherwise stay silent",
+            scheduled_type="periodic",
+            timezone_str="Europe/Budapest",
+            watch_mode=True,
+        )
+
+    assert reply == "Végre kikerült a 2027-es dátum! 🎉"
+
+
+@pytest.mark.asyncio
+async def test_generate_scheduled_reply_watch_mode_returns_fetch_failure_without_followup():
+    p = Params()
+    p.model_name = "gemini-2.5-flash"
+    p.model_api_base = ""
+    client = LLMClient(p, StateManager("test.json"))
+    calls = []
+
+    async def mock_call_genai(api_key, model_name, contents, **kwargs):
+        calls.append(contents[0])
+        return "<FETCH_URL:https://example.com/page>", 10, 5
+
+    with patch.object(client, "_call_genai", AsyncMock(side_effect=mock_call_genai)), \
+         patch.object(client, "_run_web_tools_detailed", AsyncMock(return_value=(
+             "Could not fetch https://example.com/page: HTTP 404.",
+             [("https://example.com/page", "HTTP 404")],
+         ))):
+        result = await client.generate_scheduled_reply_result(
+            system_prompt="System prompt test",
+            memory_context="",
+            transcript="",
+            scheduled_description="Check https://example.com/page and notify if the date appears",
+            scheduled_type="periodic",
+            timezone_str="Europe/Budapest",
+            watch_mode=True,
+        )
+
+    assert result.text is None
+    assert result.fetch_failure == "https://example.com/page: HTTP 404"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_web_tools_detailed_collects_fetch_failure_reason():
+    p = Params()
+    client = LLMClient(p, StateManager("test.json"))
+
+    class _FetchFailure(str):
+        error = "HTTP 503"
+
+    async def fake_fetch(session, url, max_chars=8000):
+        return _FetchFailure("")
+
+    with patch.object(client, "_get_session", AsyncMock(return_value=object())), \
+         patch("llm.fetch_url", side_effect=fake_fetch):
+        block, failures = await client._run_web_tools_detailed([], [("https://example.com/down", False)])
+
+    assert failures == [("https://example.com/down", "HTTP 503")]
+    assert "Could not fetch https://example.com/down: HTTP 503." in block
 
 
 def test_extract_poll_hungarian_with_intro_text():
